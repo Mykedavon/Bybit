@@ -12,6 +12,8 @@ const decision = require('./managers/decision');
 const executor = require('./managers/executor');
 const buyerMessaging = require('./managers/buyerMessaging');
 
+const priceProbe = require('./managers/priceProbe');
+
 // ── Health server (lets Render see an open port) ──────────
 function startHealthServer() {
   const port = process.env.PORT || 10000;
@@ -297,6 +299,7 @@ async function main() {
   pollOrders();
   orderTimer = setInterval(pollOrders, ORDER_POLL_SECONDS * 1000);
   console.log(`[startup] order polling every ${ORDER_POLL_SECONDS}s`);
+    priceProbe.start();
 
   // 5. Daily report check every 30s
   setInterval(maybeSendDailyReport, 30 * 1000);
