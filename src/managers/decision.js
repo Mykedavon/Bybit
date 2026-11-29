@@ -251,7 +251,7 @@ function dropOutliers(candidates, lines) {
 // This works whatever Bybit's exact rule is, because it reacts to what Bybit does.
 const hiddenState = { ad1: null, ad2: null }; // { minPrice, visibleSince }
 
-function updateHiddenGuard(tag, adState, visibility, lines) {
+function updateHiddenGuard(tag, adState, visibility, lines, spendable = null) {
   const guard = hiddenState[tag];
   if (!visibility) return guard ? guard.minPrice : null;
 
@@ -273,12 +273,20 @@ function updateHiddenGuard(tag, adState, visibility, lines) {
   const canEscalate = !guard || adState.price >= guard.minPrice - 1e-9;
 
   // Offline with stock: Bybit takes ads down when they are priced too low.
+  // Only when the ad could have been live: with too little USDC for its minimum order
+  // Bybit takes it offline for that reason, which says nothing about the price.
+  const minNgn = Number(adState.minAmount);
+  const hadEnoughUsdc =
+    spendable === null ||
+    !(Number.isFinite(minNgn) && minNgn > 0) ||
+    Number(spendable) * adState.price >= minNgn;
   const offlineWithStock =
     Number.isFinite(adState.status) &&
     adState.status !== 10 &&
     adState.status !== 30 &&
     adState.lastQuantity > 0 &&
-    adState.price > 0;
+    adState.price > 0 &&
+    hadEnoughUsdc;
 
   if (offlineWithStock && canEscalate) {
     const base = Math.max(guard ? guard.minPrice : 0, adState.price);
@@ -301,7 +309,11 @@ function updateHiddenGuard(tag, adState, visibility, lines) {
   }
 
   if (guard) {
-    if (listed) {
+    // "Fine" = online and either in the market list or priced above the part of the
+    // market the list covers (an ad above the 10th cheapest is simply not listed).
+    const looksFine =
+      adState.status === 10 && (listed || adState.price > visibility.listedMax);
+    if (looksFine) {
       if (!guard.visibleSince) guard.visibleSince = now;
       if (now - guard.visibleSince >= holdMs) {
         hiddenState[tag] = null;
@@ -717,8 +729,8 @@ async function evaluateBothAds(sellCycleResult, spendable) {
   const visibility = sellCycleResult.visibility || null;
   const hiddenLine = await getHiddenLine();
   const maxMin = (a, b) => (a === null || a === undefined ? b : b === null || b === undefined ? a : Math.max(a, b));
-  const ad1HiddenMin = maxMin(updateHiddenGuard('ad1', ad1State, visibility, ad1Lines), hiddenLine);
-  const ad2HiddenMin = maxMin(updateHiddenGuard('ad2', ad2State, visibility, ad2Lines), hiddenLine);
+  const ad1HiddenMin = maxMin(updateHiddenGuard('ad1', ad1State, visibility, ad1Lines, spendable), hiddenLine);
+  const ad2HiddenMin = maxMin(updateHiddenGuard('ad2', ad2State, visibility, ad2Lines, spendable), hiddenLine);
 
   // Ad 1: first safely undercuttable competitor (tiny far-cheaper ads forfeited).
   const ad1Target = selectSafeTarget(
