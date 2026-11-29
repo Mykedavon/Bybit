@@ -406,6 +406,42 @@ async function getHiddenLine() {
   return line;
 }
 
+// ── Tie check: same price as a better-rated ad ────────────
+// At the same price Bybit ranks the advertiser with the higher completion rate first.
+// If the price we calculated equals the price of a competitor rated above
+// TIE_MIN_RATE_PCT (default 99, strictly above), we undercut that price by
+// TIE_UNDERCUT_NGN (default 0.01) and check again. The lowest allowed price is never
+// broken. TIE_UNDERCUT_NGN=0 turns this off.
+function avoidTie(price, candidates, lowerBound, lines) {
+  const step = envNum('TIE_UNDERCUT_NGN', 0.01);
+  const minRate = envNum('TIE_MIN_RATE_PCT', 99) / 100;
+  if (!step || !Array.isArray(candidates)) return price;
+
+  let p = Number(price);
+  for (let i = 0; i < 5; i++) {
+    const tied = candidates.find(
+      (c) =>
+        Math.abs(Number(c.competitor.price) - p) < 0.005 &&
+        Number(c.competitor.rate) > minRate + 1e-9
+    );
+    if (!tied) break;
+
+    const next = Number((p - step).toFixed(2));
+    const rate = (Number(tied.competitor.rate) * 100).toFixed(1);
+    if (next < lowerBound - 1e-9) {
+      lines.push(
+        `same price as ${tied.competitor.price} (rated ${rate}%, above ${(minRate * 100).toFixed(0)}%) but ${fmt(next)} would break the lowest allowed ${fmt(lowerBound)} → staying at ${fmt(p)}`
+      );
+      break;
+    }
+    lines.push(
+      `${fmt(p)} equals ${tied.competitor.price} (rated ${rate}%, above ${(minRate * 100).toFixed(0)}%) → undercutting ₦${step} more → ${fmt(next)}`
+    );
+    p = next;
+  }
+  return p;
+}
+
 // ── Select the first competitor whose undercut is safe ────
 // Candidates arrive sorted cheapest-to-most-expensive.
 // Safety floor is a restriction, not a price target.
@@ -475,9 +511,10 @@ function selectSafeTarget(
     lines.push(
       `competing with ${chosen.competitor.price} (${Math.round(chosen.competitor.quantity)} USDC) → target ${fmt(chosen.targetPrice)}`
     );
+    const finalPrice = avoidTie(chosen.targetPrice, candidates, lowerBound, lines);
 
     return {
-      targetPrice: chosen.targetPrice,
+      targetPrice: finalPrice,
       cheapest: chosen.competitor,
       candidates,
       reason: 'safe_competitor_target',
@@ -490,7 +527,7 @@ function selectSafeTarget(
   );
 
   return {
-    targetPrice: lowerBound,
+    targetPrice: avoidTie(lowerBound, candidates, lowerBound, lines),
     cheapest: null,
     candidates,
     reason: 'safety_floor_fallback',

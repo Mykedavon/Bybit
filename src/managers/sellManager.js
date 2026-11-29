@@ -66,6 +66,7 @@ function buildCandidates(competitorPool) {
         price: Number(ad.price),
         nickName: ad.nickName || 'unknown',
         quantity: Number(ad.quantity) || 0,
+        rate: Number(ad.completionRate) || 0,
       },
     };
   });

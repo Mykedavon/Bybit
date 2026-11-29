@@ -11,9 +11,10 @@
 // - While the ad is online, every cycle it re-syncs BOTH the price and the quantity
 //   (so a cancelled or new sell order is reflected). Bybit takes the ad offline by
 //   itself when the remaining value drops below the minimum order.
-// - The bot never changes your order limits (min/max): it sends them back as they are.
 // - Competitors: reliable traders with enough USDC whose limits cover
 //   AUTO_BUY_FILTER_FIAT_NGN. Bids #1 + step when the top 3 are tight, else #2 + step.
+//   If the bid equals the price of an ad rated above TIE_MIN_RATE_PCT it bids
+//   TIE_UNDERCUT_NGN more (a better-rated ad ranks first at the same price).
 
 const { client } = require('../bybit/client');
 const { fetchLiveBuyAds } = require('../bybit/market');
@@ -131,6 +132,27 @@ function computeBuyTarget(filteredAds) {
   }
 
   let targetPrice = Number((anchorPrice + step).toFixed(2));
+
+  // Tie check: at the same price the advertiser with the higher completion rate ranks
+  // first. If our bid equals the price of an ad rated above TIE_MIN_RATE_PCT
+  // (default 99, strictly above), bid TIE_UNDERCUT_NGN (default 0.01) higher and check again.
+  const tieStep = Number.isFinite(Number(process.env.TIE_UNDERCUT_NGN)) && process.env.TIE_UNDERCUT_NGN !== ''
+    ? Number(process.env.TIE_UNDERCUT_NGN) : 0.01;
+  const tieMinRate = (Number.isFinite(Number(process.env.TIE_MIN_RATE_PCT)) && process.env.TIE_MIN_RATE_PCT !== ''
+    ? Number(process.env.TIE_MIN_RATE_PCT) : 99) / 100;
+  if (tieStep > 0) {
+    for (let i = 0; i < 5; i++) {
+      const tied = sortedDesc.find(
+        (ad) =>
+          Math.abs(Number(ad.price) - targetPrice) < 0.005 &&
+          (Number(ad.completionRate) || 0) > tieMinRate + 1e-9
+      );
+      if (!tied) break;
+      const next = Number((targetPrice + tieStep).toFixed(2));
+      selectionReason += ` | ₦${targetPrice} equals an ad rated ${((Number(tied.completionRate) || 0) * 100).toFixed(1)}% (above ${(tieMinRate * 100).toFixed(0)}%) → bidding ₦${tieStep} more → ${next}`;
+      targetPrice = next;
+    }
+  }
 
   if (config.autoBuy.maxPriceNgn > 0 && targetPrice > config.autoBuy.maxPriceNgn) {
     targetPrice = Number(config.autoBuy.maxPriceNgn.toFixed(2));
@@ -326,7 +348,7 @@ async function runAutoBuyCycle() {
     step = 'extractPaymentIds';
     const paymentIds = extractPaymentIds(buyAdId, info);
 
-    // Case 1: ad offline (or stuck below the minimum order) and owned USDC below
+    // Case 1: ad offline (or stuck below the minimum order) and spendable below
     // trigger → edit it and make sure it is online
     if (needsPost) {
       const buyQty = desiredQty;
