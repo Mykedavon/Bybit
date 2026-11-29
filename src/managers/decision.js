@@ -5,7 +5,6 @@
 // If a competitor's undercut target is below safety, that competitor is skipped
 // and the next one is used. Ad 2 also stays above ad 1 by a gap.
 // Ad 1 forfeits tiny, far-cheaper competitors (likely hidden by Bybit).
-// A hidden-ad guard stops pricing below the price at which Bybit hid an ad.
 
 const { client } = require('../bybit/client');
 const { scheduleP2P } = require('../bybit/p2pRaw');
@@ -269,7 +268,29 @@ function updateHiddenGuard(tag, adState, visibility, lines) {
     adState.price > 0 &&
     adState.price <= visibility.listedMax;
 
-  if (shouldBeListed && !listed) {
+  // Only raise the minimum again when the ad was actually sitting at/above the
+  // current minimum (otherwise our last edit simply has not happened yet).
+  const canEscalate = !guard || adState.price >= guard.minPrice - 1e-9;
+
+  // Offline with stock: Bybit takes ads down when they are priced too low.
+  const offlineWithStock =
+    Number.isFinite(adState.status) &&
+    adState.status !== 10 &&
+    adState.status !== 30 &&
+    adState.lastQuantity > 0 &&
+    adState.price > 0;
+
+  if (offlineWithStock && canEscalate) {
+    const base = Math.max(guard ? guard.minPrice : 0, adState.price);
+    const minPrice = Number((base + step).toFixed(2));
+    hiddenState[tag] = { minPrice, visibleSince: null };
+    lines.push(
+      `OFFLINE: ad is not online (status ${adState.status}) at ₦${fmt(adState.price)} → will not price below ₦${fmt(minPrice)}`
+    );
+    return minPrice;
+  }
+
+  if (shouldBeListed && !listed && canEscalate) {
     const base = Math.max(guard ? guard.minPrice : 0, adState.price);
     const minPrice = Number((base + step).toFixed(2));
     hiddenState[tag] = { minPrice, visibleSince: null };
@@ -297,10 +318,98 @@ function updateHiddenGuard(tag, adState, visibility, lines) {
   return null;
 }
 
+// ── Hidden-price line (Bybit NGN weighted ranking) ────────
+// Tests showed Bybit hides an ad priced about 0.5% below the recent average
+// transaction price (visible 0.52% below, hidden 0.55% below). Bybit's own average
+// is not public, so the average price of YOUR completed sells in the last hour is
+// used as a stand-in. Both ads never go below
+//   average x (1 - (HIDE_BAND_PCT - HIDE_SAFETY_PCT) / 100)
+// HIDE_BAND_PCT (default 0.5) = how far below the average Bybit hides ads.
+// HIDE_SAFETY_PCT (default 0.1) = extra cushion kept above that edge.
+// HIDE_LINE_ON=false turns it off. With no sells in the last HIDE_REF_STALE_HOURS
+// (default 6) there is no reference and the line is not applied.
+const hiddenLineCache = { at: 0, avg: null, n: 0, goodAt: 0 };
+let lastHiddenLineSig = null;
+
+async function getHiddenLine() {
+  if (String(process.env.HIDE_LINE_ON || 'true').toLowerCase() === 'false') return null;
+  const band = envNum('HIDE_BAND_PCT', 0.5);
+  const safety = envNum('HIDE_SAFETY_PCT', 0.1);
+  if (!band) return null;
+
+  const TTL = 3 * 60 * 1000;
+  if (!hiddenLineCache.at || Date.now() - hiddenLineCache.at >= TTL) {
+    try {
+      const res = await withRetry('own sells', () =>
+        client.getMyOrders({ side: '1', status: '50', page: '1', size: '30' })
+      );
+      const code = res && (res.ret_code ?? res.retCode);
+      if (code !== undefined && code !== 0) {
+        throw new Error(`${res.ret_msg ?? res.retMsg ?? 'error'} (ErrCode: ${code})`);
+      }
+
+      const items = ((res.result || res).items || []).filter(
+        (o) => o.tokenId === config.market.coin
+      );
+      const since = Date.now() - 60 * 60 * 1000;
+      let sumPQ = 0;
+      let sumQ = 0;
+      let n = 0;
+      for (const o of items) {
+        const t = Number(o.createDate);
+        const when = t > 1e12 ? t : t * 1000;
+        if (!Number.isFinite(when) || when < since) continue;
+        const price = Number(o.price);
+        let qty = Number(o.notifyTokenQuantity);
+        if (!Number.isFinite(qty) || qty <= 0) {
+          const amount = Number(o.amount) || 0;
+          qty = price > 0 && amount > price ? amount / price : amount;
+        }
+        if (!(price > 0) || !(qty > 0)) continue;
+        sumPQ += price * qty;
+        sumQ += qty;
+        n += 1;
+      }
+
+      hiddenLineCache.at = Date.now();
+      hiddenLineCache.n = n;
+      if (n > 0 && sumQ > 0) {
+        hiddenLineCache.avg = sumPQ / sumQ;
+        hiddenLineCache.goodAt = Date.now();
+      }
+    } catch (err) {
+      hiddenLineCache.at = Date.now() - TTL + 30000; // try again in 30s
+      console.log(`[hidden-line] could not read your recent sells (${err.message})`);
+    }
+  }
+
+  const staleMs = envNum('HIDE_REF_STALE_HOURS', 6) * 3600 * 1000;
+  if (!hiddenLineCache.avg || Date.now() - hiddenLineCache.goodAt > staleMs) {
+    if (lastHiddenLineSig !== 'none') {
+      lastHiddenLineSig = 'none';
+      console.log('[hidden-line] no completed sells in the reference window — hidden-price line not applied');
+    }
+    return null;
+  }
+
+  const pct = Math.max(0, band - safety);
+  const line = Number((hiddenLineCache.avg * (1 - pct / 100)).toFixed(2));
+  const ageMin = Math.round((Date.now() - hiddenLineCache.goodAt) / 60000);
+  const sig = `${line}|${hiddenLineCache.n}`;
+  if (sig !== lastHiddenLineSig) {
+    lastHiddenLineSig = sig;
+    console.log(
+      `[hidden-line] avg of your sells ₦${fmt(hiddenLineCache.avg)} (${hiddenLineCache.n} order${hiddenLineCache.n === 1 ? '' : 's'} in the last hour${hiddenLineCache.n === 0 || ageMin > 60 ? `, from ${ageMin} min ago` : ''}) ` +
+        `| Bybit hides ads ~${band}% below it | keeping ${pct.toFixed(2)}% below → minimum price ₦${fmt(line)}`
+    );
+  }
+  return line;
+}
+
 // ── Select the first competitor whose undercut is safe ────
 // Candidates arrive sorted cheapest-to-most-expensive.
 // Safety floor is a restriction, not a price target.
-// minPrice (ad 2 gap and/or hidden-ad guard) is a second lower limit.
+// minPrice (ad 2 only) is ad 1's price plus the gap.
 // Every skipped competitor and the final choice are written to `lines`.
 function selectSafeTarget(
   originalTarget,
@@ -358,7 +467,7 @@ function selectSafeTarget(
     const why =
       Number(c.targetPrice) < floorVal
         ? `below safety floor ${fmt(floorVal)}`
-        : `below the minimum ₦${fmt(minVal)} (ad 1 gap or hidden-ad guard)`;
+        : `below the minimum ₦${fmt(minVal)} (ad 1 gap, hidden-ad guard or hidden-price line)`;
     lines.push(`skip ${c.competitor.price}: undercut ${fmt(c.targetPrice)} is ${why}`);
   }
 
@@ -428,6 +537,39 @@ function decideForAd(adState, target, spendable, floor) {
     };
   }
 
+  // Balance too small for the ad's minimum order: Bybit rejects every edit
+  // (912120023), so don't try. Wait until there is enough USDC again.
+  const minNgn = Number(adState.minAmount);
+  if (Number.isFinite(minNgn) && minNgn > 0 && spendable * target.targetPrice < minNgn) {
+    return {
+      ...result,
+      action: 'SKIP',
+      reason: 'balance_below_min_order',
+      spendable,
+      minNgn,
+      minOrderUsdc: minNgn / target.targetPrice,
+    };
+  }
+
+  // Ad is offline (Bybit took it down): edits are rejected, it has to be relisted.
+  const relistOn = String(process.env.AUTO_RELIST_SELL_ADS || 'true').toLowerCase() !== 'false';
+  const offline =
+    Number.isFinite(adState.status) && adState.status !== 10 && adState.status !== 30;
+  if (offline && relistOn && spendable > 0) {
+    return {
+      ...result,
+      action: 'EDIT',
+      relist: true,
+      newPrice: target.targetPrice,
+      newQuantity: spendable,
+      priceChanged: Math.abs(adState.price - target.targetPrice) > 0.001,
+      quantityChanged: true,
+      targetPrice: target.targetPrice,
+      cheapest: target.cheapest,
+      targetReason: target.reason,
+    };
+  }
+
   const priceChanged = Math.abs(adState.price - target.targetPrice) > 0.001;
   const quantityChanged = Math.abs(currentQty - spendable) > 0.01;
 
@@ -465,11 +607,16 @@ function describeDecision(d, weightedAvg) {
     const parts = [];
     if (d.priceChanged) parts.push(`price ${fmt(d.currentPrice)} → ${fmt(d.newPrice)}`);
     if (d.quantityChanged) parts.push(`qty ${fmt(d.currentQuantity)} → ${fmt(d.newQuantity)}`);
+    if (d.relist) return `RELIST (ad was offline) ${parts.join(', ')} | profit ${profit(d.newPrice)}/USDC`;
     return `EDIT ${parts.join(', ')} | profit ${profit(d.newPrice)}/USDC`;
   }
 
   if (d.action === 'BLOCK') {
     return `BLOCKED (${d.reason}): target ${fmt(d.targetPrice)} vs floor ${fmt(d.floor)}`;
+  }
+
+  if (d.reason === 'balance_below_min_order') {
+    return `WAITING: only ${fmt(d.spendable)} USDC spendable, below the ad's minimum order (₦${Number(d.minNgn).toLocaleString('en-US')} ≈ ${fmt(d.minOrderUsdc)} USDC) — not editing`;
   }
 
   if (d.reason === 'no_change_needed') {
@@ -531,8 +678,10 @@ async function evaluateBothAds(sellCycleResult, spendable) {
 
   // Did Bybit hide either ad? If so, never price below the hidden price again.
   const visibility = sellCycleResult.visibility || null;
-  const ad1HiddenMin = updateHiddenGuard('ad1', ad1State, visibility, ad1Lines);
-  const ad2HiddenMin = updateHiddenGuard('ad2', ad2State, visibility, ad2Lines);
+  const hiddenLine = await getHiddenLine();
+  const maxMin = (a, b) => (a === null || a === undefined ? b : b === null || b === undefined ? a : Math.max(a, b));
+  const ad1HiddenMin = maxMin(updateHiddenGuard('ad1', ad1State, visibility, ad1Lines), hiddenLine);
+  const ad2HiddenMin = maxMin(updateHiddenGuard('ad2', ad2State, visibility, ad2Lines), hiddenLine);
 
   // Ad 1: first safely undercuttable competitor (tiny far-cheaper ads forfeited).
   const ad1Target = selectSafeTarget(
@@ -589,4 +738,5 @@ module.exports = {
   decideForAd,
   evaluateBothAds,
   noteCollision,
+  getHiddenLine,
 };
