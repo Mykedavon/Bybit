@@ -12,12 +12,20 @@ bot.catch((err) => {
 });
 
 // ── Bot mode state ────────────────────────────────────────
-// 'auto' or 'manual'. Resets to 'auto' on restart (per spec).
-let mode = 'auto';
+// Two separate switches, both reset to 'auto' on restart:
+//   sellMode: 'manual' = the bot never changes the PRICE of your sell ads.
+//             It still keeps the quantity up to date and still messages buyers.
+//   buyMode:  'manual' = the bot does not touch the buy ad at all.
+let sellMode = 'auto';
+let buyMode = 'auto';
 let panelMessageId = null;
 
-function getMode() { return mode; }
-function isManual() { return mode === 'manual'; }
+function getMode() { return sellMode; }
+function isSellPriceManual() { return sellMode === 'manual'; }
+function isBuyManual() { return buyMode === 'manual'; }
+// Kept for older code that still calls it (index.js). Manual mode no longer stops
+// the cycle or the buyer messages, so this always answers false.
+function isManual() { return false; }
 
 // ── Message tracking for deletions ────────────────────────
 const timers = new Map(); // key -> timeout handle
@@ -50,15 +58,21 @@ async function send(chatId, text, options = {}, deleteAfterMs = 0) {
 
 // ── Mode button panel ─────────────────────────────────────
 function buildPanel() {
-  const label = mode === 'auto' ? 'Sell Bot: Auto ✅' : 'Sell Bot: Manual ⏸️';
+  const sellLabel =
+    sellMode === 'auto' ? 'Sell price: Auto ✅' : 'Sell price: Manual ⏸️ (qty still updates)';
+  const buyLabel = buyMode === 'auto' ? 'Buy ad: Auto ✅' : 'Buy ad: Manual ⏸️ (untouched)';
   return Markup.inlineKeyboard([
-    [Markup.button.callback(label, 'toggle_mode')],
+    [Markup.button.callback(sellLabel, 'toggle_mode')],
+    [Markup.button.callback(buyLabel, 'toggle_buy_mode')],
   ]);
 }
 
 async function sendPanel() {
   const chatId = config.telegram.chatId;
-  const text = 'Sell Bot control panel.\nTap the button to switch mode.';
+  const text =
+    'Control panel.\n' +
+    'Sell price: Manual = you set the price, the bot still updates quantity and messages buyers.\n' +
+    'Buy ad: Manual = the bot does not edit the buy ad at all.';
   const msg = await bot.telegram.sendMessage(chatId, text, buildPanel());
   panelMessageId = msg.message_id;
   try { await bot.telegram.pinChatMessage(chatId, msg.message_id); } catch (_) {}
@@ -83,8 +97,22 @@ async function refreshPanel() {
 
 // ── Toggle handler ────────────────────────────────────────
 bot.action('toggle_mode', async (ctx) => {
-  mode = mode === 'auto' ? 'manual' : 'auto';
-  await ctx.answerCbQuery(mode === 'auto' ? 'Auto mode' : 'Manual mode');
+  sellMode = sellMode === 'auto' ? 'manual' : 'auto';
+  console.log(
+    `[mode] sell price → ${sellMode.toUpperCase()}` +
+      (sellMode === 'manual' ? ' (prices are yours; quantity and messages keep running)' : ' (bot sets prices again)')
+  );
+  await ctx.answerCbQuery(sellMode === 'auto' ? 'Sell price: Auto' : 'Sell price: Manual');
+  await refreshPanel();
+});
+
+bot.action('toggle_buy_mode', async (ctx) => {
+  buyMode = buyMode === 'auto' ? 'manual' : 'auto';
+  console.log(
+    `[mode] buy ad → ${buyMode.toUpperCase()}` +
+      (buyMode === 'manual' ? ' (nothing on the buy ad will be edited)' : ' (bot manages the buy ad again)')
+  );
+  await ctx.answerCbQuery(buyMode === 'auto' ? 'Buy ad: Auto' : 'Buy ad: Manual');
   await refreshPanel();
 });
 
@@ -191,6 +219,8 @@ module.exports = {
   stop,
   getMode,
   isManual,
+  isSellPriceManual,
+  isBuyManual,
   send,
   sendPanel,
   sendProfitFloorWarning,

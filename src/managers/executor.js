@@ -20,6 +20,23 @@ const inventory = require('./inventory');
 const config = require('../config');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const fmt2 = (n) => (Number.isFinite(Number(n)) ? Number(n).toFixed(2) : 'n/a');
+// "ad1" / "ad2" label for the log, from the ad id
+const adTag = (adId) =>
+  String(adId) === String(config.ads.sellAd1Id) ? 'ad1'
+    : String(adId) === String(config.ads.sellAd2Id) ? 'ad2'
+    : `ad ${adId}`;
+// Plain-words reason for the "how" line
+function plainError(msg) {
+  const m = String(msg || '');
+  if (m.includes('912300121')) return 'Bybit says the ad cannot be changed in its current status (912300121)';
+  if (m.includes('912120023')) return 'balance too small for the ad\'s minimum order (912120023)';
+  if (m.includes('912120024')) return 'not enough USDC for that quantity (912120024)';
+  if (m.includes('912120050')) return 'Bybit edit limit reached for this ad (912120050)';
+  if (m.includes('90043')) return 'price too close to your other ad (90043)';
+  if (m.includes('10006')) return 'Bybit rate limit (10006)';
+  return m || 'unknown error';
+}
 const floor2 = (n) => Math.floor(Number(n) * 100 + 1e-9) / 100;
 
 const FIRST_VARIANT = 1; // variant 0 (original format) is known to be rejected
@@ -111,10 +128,6 @@ async function getPaymentIds(adId, force = false) {
   }
 
   paymentCache.set(adId, { ids, at: Date.now() });
-  console.log(
-    `[executor] ad ${adId} payment methods: ` +
-    terms.map((t) => `${t.id}(type ${t.paymentType})`).join(', ')
-  );
   return ids;
 }
 
@@ -128,7 +141,7 @@ function normalizePrefs(prefs) {
 }
 
 // ── Build the update request for a given variant ──────────
-function buildParams(variant, adState, price, quantity, paymentIds) {
+function buildParams(variant, adState, price, quantity, paymentIds, actionType = 'MODIFY') {
   const adId = adState.id;
   if (!originalMax.has(adId)) originalMax.set(adId, Number(adState.maxAmount));
 
@@ -143,7 +156,7 @@ function buildParams(variant, adState, price, quantity, paymentIds) {
     remark: adState.remark || '',
     tradingPreferenceSet: adState.tradingPreferenceSet || {},
     paymentIds,
-    actionType: 'MODIFY',
+    actionType,
     paymentPeriod: String(adState.paymentPeriod || '15'),
   };
 
@@ -208,18 +221,25 @@ async function dumpDiagnostics(adId, params) {
 }
 
 // ── Apply one edit ────────────────────────────────────────
-async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityChanged) {
+async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityChanged, relist = false) {
   const adId = adState.id;
+  const tag = adTag(adId);
+  let actionType = relist ? 'ACTIVE' : 'MODIFY';
+  let triedOtherAction = false;
 
   // Cooling down after a rejected request, inactive ad, or Bybit's edit limit
   const cd = cooldown.get(adId);
   if (cd && Date.now() < cd.until) {
+    const left = Math.ceil((cd.until - Date.now()) / 1000);
     if (cd.kind === 'limit') {
+      console.log(`[${tag}] how: waiting — Bybit's edit limit was reached, ${left}s left`);
       return { ok: true, adId, action: 'skipped', reason: 'edit_limit_cooldown' };
     }
     if (cd.kind === 'inactive') {
+      console.log(`[${tag}] how: waiting — Bybit refused the last ${relist ? 'relist' : 'edit'}, trying again in ${left}s`);
       return { ok: true, adId, action: 'skipped', reason: 'ad_inactive_cooldown' };
     }
+    console.log(`[${tag}] how: waiting — last request was rejected, trying again in ${left}s`);
     return { ok: false, adId, reason: 'cooldown_after_error' };
   }
 
@@ -227,7 +247,7 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
   const rate = canEdit(adId);
   if (!rate.allowed) {
     console.log(
-      `[executor] ad ${adId}: ${rate.countInWindow} edit attempts in the last 5 minutes — skipping`
+      `[${tag}] how: skipped — ${rate.countInWindow} edit attempts in the last 5 minutes (my own safety limit)`
     );
     return { ok: true, adId, action: 'skipped', reason: 'edit_limit_local' };
   }
@@ -271,7 +291,7 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
 
   // Dry run: show exactly what would be sent, then stop
   if (config.dryRun) {
-    const params = buildParams(v, adState, price, quantity, paymentIds);
+    const params = buildParams(v, adState, price, quantity, paymentIds, actionType);
     console.log(
       `[executor] DRY_RUN — would update ad ${adId}: ` +
       `price ${adState.price} -> ${params.price}, ` +
@@ -281,6 +301,11 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
     return { ok: true, adId, action: 'dry_run', newPrice, newQuantity };
   }
 
+  console.log(
+    `[${tag}] how: sending ${actionType}${relist ? ' (relist the offline ad)' : ''} → ` +
+      `price ₦${fmt2(price)}, qty ${fmt2(quantity)} USDC`
+  );
+
   // Try the variants, starting from the one that worked last time
   let sent = null;
   let lastErr = null;
@@ -289,7 +314,7 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
   let refreshedBalance = false;
 
   while (v <= LAST_VARIANT) {
-    const params = buildParams(v, adState, price, quantity, paymentIds);
+    const params = buildParams(v, adState, price, quantity, paymentIds, actionType);
 
     // Variant 3 only makes sense if the ad can still fill its minimum order
     if (v === LAST_VARIANT && Number(params.maxAmount) < Number(adState.minAmount)) {
@@ -302,15 +327,23 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
       await sendUpdate(adId, params);
       workingVariant.set(adId, v);
       sent = params;
-      console.log(`[executor] ad ${adId} updated (variant ${v})`);
       break;
     } catch (err) {
       lastErr = err;
       const msg = String(err.message || '');
-      console.error(`[executor] updateAd failed for ad ${adId} (variant ${v}): ${msg}`);
+      console.error(`[${tag}] how: Bybit rejected ${actionType} (variant ${v}): ${plainError(msg)}`);
 
-      // Ad is offline/inactive and cannot be modified in its current status
-      if (msg.includes('912300121')) break;
+      // Ad is offline/inactive and cannot be modified in its current status.
+      // For a relist, try the other action once (some ads only come back with MODIFY).
+      if (msg.includes('912300121')) {
+        if (relist && !triedOtherAction) {
+          triedOtherAction = true;
+          actionType = actionType === 'ACTIVE' ? 'MODIFY' : 'ACTIVE';
+          console.log(`[${tag}] how: trying ${actionType} instead`);
+          continue;
+        }
+        break;
+      }
 
       // Price too close to your other ad: not a request problem, stop here
       if (msg.includes('90043')) break;
@@ -365,7 +398,12 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
 
     if (msg.includes('912300121')) {
       cooldown.set(adId, { until: Date.now() + INACTIVE_COOLDOWN_MS, kind: 'inactive' });
-      console.log(`[executor] ad ${adId}: ad not modifiable (912300121) — skipping for 60s`);
+      console.log(
+        relist
+          ? `[${tag}] how: FAILED — Bybit refused to relist it with ACTIVE and MODIFY (912300121). ` +
+              `Open the ad in the Bybit app and check why it is off (balance, limits, payment method). Retrying in 60s`
+          : `[${tag}] how: FAILED — the ad cannot be edited in its current status (912300121). Retrying in 60s`
+      );
       return { ok: true, adId, action: 'skipped', reason: 'ad_inactive_cooldown' };
     }
 
@@ -377,7 +415,7 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
 
     if (msg.includes('912120050')) {
       cooldown.set(adId, { until: Date.now() + LIMIT_COOLDOWN_MS, kind: 'limit' });
-      console.error(`[executor] ad ${adId}: Bybit edit limit reached — pausing edits for 5 minutes`);
+      console.error(`[${tag}] how: FAILED — Bybit edit limit reached, pausing edits for 5 minutes`);
       return { ok: true, adId, action: 'skipped', reason: 'edit_limit_cooldown' };
     }
 
@@ -387,7 +425,7 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
 
     if (msg.includes('10001') || msg.includes('912300013')) {
       cooldown.set(adId, { until: Date.now() + ERROR_COOLDOWN_MS, kind: 'error' });
-      console.error(`[executor] ad ${adId}: request rejected — pausing edits for 5 minutes`);
+      console.error(`[${tag}] how: FAILED — request rejected, pausing edits for 5 minutes`);
       await dumpDiagnostics(adId, lastParams);
     }
 
@@ -397,6 +435,20 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
       reason: 'update_failed',
       error: lastErr ? lastErr.message : 'no_variant_applicable',
     };
+  }
+
+  // A relist that went through as MODIFY may still be offline: send ACTIVE once
+  if (relist && actionType === 'MODIFY') {
+    try {
+      await sleep(1500);
+      const mid = await getAdState(adId);
+      if (Number(mid.status) !== 10) {
+        console.log(`[${tag}] how: ad still offline after MODIFY — sending ACTIVE`);
+        await sendUpdate(adId, buildParams(workingVariant.get(adId) ?? v, adState, price, quantity, paymentIds, 'ACTIVE'));
+      }
+    } catch (e) {
+      console.log(`[${tag}] how: ACTIVE after MODIFY failed: ${plainError(e.message)}`);
+    }
   }
 
   // Verify: give Bybit a moment, read the ad back, try once more if it differs
@@ -421,6 +473,7 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
       priceOk: !priceChanged || (Number.isFinite(afterPrice) && Math.abs(afterPrice - newPrice) < 0.001),
       qtyOk: !checkQty || (Number.isFinite(afterQty) && Math.abs(afterQty - sentQty) < 0.011),
     };
+    if (relist && Number(after?.status) !== 10) check.qtyOk = false;
     if (check.priceOk && check.qtyOk) break;
   }
 
@@ -435,8 +488,8 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
 
   if (!check.priceOk || !check.qtyOk) {
     console.error(
-      `[executor] VERIFY ad ${adId}: expected price ${newPrice} available qty ${sentQty}, ` +
-      `Bybit shows price ${after.price} available qty ${after.lastQuantity} (total ${after.quantity})`
+      `[${tag}] how: FAILED to confirm — expected ₦${fmt2(newPrice)} / ${fmt2(sentQty)} USDC${relist ? ' and online' : ''}, ` +
+      `Bybit shows ₦${fmt2(after.price)} / ${fmt2(after.lastQuantity)} USDC, status ${after.status}`
     );
     return {
       ok: false,
@@ -447,10 +500,16 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
     };
   }
 
+  console.log(
+    `[${tag}] how: Bybit confirmed — ${relist ? 'ad is ONLINE again at ' : 'now '}` +
+      `₦${fmt2(after.price)}, ${fmt2(after.lastQuantity)} USDC${relist ? '' : ' available'}`
+  );
+
   return {
     ok: true,
     adId,
-    action: priceChanged && quantityChanged ? 'price_and_quantity'
+    action: relist ? 'relisted'
+          : priceChanged && quantityChanged ? 'price_and_quantity'
           : priceChanged ? 'price_only'
           : 'quantity_only',
     newPrice: after.price,
@@ -482,7 +541,8 @@ async function applyDecision(decision, adState) {
       decision.newPrice,
       decision.newQuantity,
       decision.priceChanged,
-      decision.quantityChanged
+      decision.quantityChanged,
+      Boolean(decision.relist)
     );
   }
 

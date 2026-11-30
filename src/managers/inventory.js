@@ -29,10 +29,19 @@ async function getUsdcBalances() {
   return { spendable, onHold, total };
 }
 
+// Printed only when the balance changes, so the log is not filled with the same line.
+let lastSpendableLogged = null;
+
 async function getSpendableUsdc() {
   const { spendable } = await getUsdcBalances();
 
-  console.log(`[inventory] spendable ${config.market.coin}: ${spendable}`);
+  if (lastSpendableLogged === null || Math.abs(spendable - lastSpendableLogged) > 0.005) {
+    console.log(
+      `[inventory] spendable ${config.market.coin}: ${spendable}` +
+        (lastSpendableLogged === null ? '' : ` (was ${lastSpendableLogged})`)
+    );
+    lastSpendableLogged = spendable;
+  }
 
   return spendable;
 }

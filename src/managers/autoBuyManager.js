@@ -12,15 +12,26 @@
 //   (so a cancelled or new sell order is reflected). Bybit takes the ad offline by
 //   itself when the remaining value drops below the minimum order.
 // - Competitors: reliable traders with enough USDC whose limits cover
-//   AUTO_BUY_FILTER_FIAT_NGN. Bids #1 + step when the top 3 are tight, else #2 + step.
-//   If the bid equals the price of an ad rated above TIE_MIN_RATE_PCT it bids
-//   TIE_UNDERCUT_NGN more (a better-rated ad ranks first at the same price).
+//   AUTO_BUY_FILTER_FIAT_NGN and whose max limit - min limit is at least
+//   MIN_LIMIT_SPREAD_NGN (default 15000). Bids #1 + step when the top 3 are tight,
+//   else #2 + step.
+// - Telegram "Buy ad: Manual" button: when on, this module does not touch the buy ad.
 
 const { client } = require('../bybit/client');
 const { fetchLiveBuyAds } = require('../bybit/market');
 const { scheduleP2P } = require('../bybit/p2pRaw');
 const { getUsdcBalances, getPendingBuyIncomingUsdc } = require('./inventory');
+const { spreadNeed, spreadOk, describeNarrow } = require('./limitFilter');
 const config = require('../config');
+
+// Telegram "Buy ad: Manual" switch
+function buyIsManual() {
+  try {
+    return require('../telegram/bot').isBuyManual();
+  } catch (_) {
+    return false;
+  }
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const floor2 = (n) => Math.floor(Number(n) * 100 + 1e-9) / 100;
@@ -37,6 +48,9 @@ const PAYMENT_CACHE_MS = 10 * 60 * 1000;
 let timer = null;
 let running = false;
 let lastQuietMsg = null; // repeated "nothing to do" lines are printed once
+let lastStatusSig = null;
+let lastMarketSig = null;
+let lastIgnoredSig = null;
 
 function runP2P(fn) {
   return typeof scheduleP2P === 'function' ? scheduleP2P(fn) : fn();
@@ -112,9 +126,10 @@ function computeBuyTarget(filteredAds) {
   const maxSpread = config.autoBuy.maxSpreadNgn; // default 1.00 NGN
   const step = config.autoBuy.outbidStepNgn; // default 0.01 NGN
 
+  const d1 = (n) => Number(n).toFixed(2);
   let anchorPrice = first;
   let rankTarget = 1;
-  let selectionReason = 'top 3 are close together, bidding above #1';
+  let selectionReason = `top bids are within ₦${d1(maxSpread)} of each other and of the top-10 average → bidding above #1 (₦${d1(first)})`;
 
   if (second !== null) {
     const gap1to2 = first - second;
@@ -127,7 +142,13 @@ function computeBuyTarget(filteredAds) {
     if (!top3Tight || !closeToAvg) {
       anchorPrice = second;
       rankTarget = 2;
-      selectionReason = `#1 (${first}) looks like an outlier vs #2 (${second}) / avg ${avgTop10.toFixed(2)}, bidding above #2`;
+      const why = [];
+      if (gap1to2 > maxSpread + 1e-9) why.push(`₦${d1(gap1to2)} above #2 (₦${d1(second)})`);
+      if (third !== null && gap1to3 > maxSpread + 1e-9) why.push(`₦${d1(gap1to3)} above #3 (₦${d1(third)})`);
+      if (!closeToAvg) why.push(`₦${d1(gap1toAvg)} above the top-${top10.length} average (₦${d1(avgTop10)})`);
+      selectionReason =
+        `#1 (₦${d1(first)}) is ${why.join(', ')} — more than the ₦${d1(maxSpread)} allowed, so it is treated as an outlier → ` +
+        `bidding above #2 (₦${d1(second)}) and sitting second`;
     }
   }
 
@@ -149,19 +170,25 @@ function computeBuyTarget(filteredAds) {
       );
       if (!tied) break;
       const next = Number((targetPrice + tieStep).toFixed(2));
-      selectionReason += ` | ₦${targetPrice} equals an ad rated ${((Number(tied.completionRate) || 0) * 100).toFixed(1)}% (above ${(tieMinRate * 100).toFixed(0)}%) → bidding ₦${tieStep} more → ${next}`;
+      selectionReason += ` | ₦${targetPrice} equals an ad rated ${((Number(tied.completionRate) || 0) * 100).toFixed(1)}% (above ${(tieMinRate * 100).toFixed(0)}%) → bidding ₦${tieStep} more → ₦${next}`;
       targetPrice = next;
     }
   }
 
+  let capped = false;
   if (config.autoBuy.maxPriceNgn > 0 && targetPrice > config.autoBuy.maxPriceNgn) {
+    const wanted = targetPrice;
     targetPrice = Number(config.autoBuy.maxPriceNgn.toFixed(2));
-    selectionReason += ` (capped at AUTO_BUY_MAX_PRICE_NGN ${config.autoBuy.maxPriceNgn})`;
+    capped = true;
+    selectionReason +=
+      ` | CAPPED: wanted ₦${d1(wanted)} but your price cap AUTO_BUY_MAX_PRICE_NGN is ₦${d1(config.autoBuy.maxPriceNgn)}` +
+      (first > targetPrice + 1e-9 ? ` — the top bid is ₦${d1(first)}, so you cannot reach #1` : '');
   }
 
   return {
     targetPrice,
     rankTarget,
+    capped,
     reason: selectionReason,
     avgTop10: Number(avgTop10.toFixed(2)),
     firstPrice: first,
@@ -260,6 +287,10 @@ async function updateBuyAd(adId, info, price, quantity, paymentIds, actionType =
 // ── Main cycle ────────────────────────────────────────────
 async function runAutoBuyCycle() {
   if (running) return { ok: true, skipped: 'already_running' };
+  if (buyIsManual()) {
+    logQuiet('[autoBuy] buy ad is in MANUAL mode — nothing is edited (tap "Buy ad" in Telegram to give it back to the bot)');
+    return { ok: true, skipped: 'manual_mode' };
+  }
   const buyAdId = cleanAdId(config.ads.buyAd1Id);
   if (!buyAdId) {
     return { ok: true, skipped: 'no_buy_ad_id_configured' };
@@ -299,14 +330,18 @@ async function runAutoBuyCycle() {
     const stuck = online && remainingNow * (Number(info.price) || 0) < minOrderNow;
     const needsPost = !online || stuck;
 
-    console.log(
-      `[autoBuy] USDC: spendable ${fmt(spendable)} + sell hold ${fmt(onHold)} + buy incoming ${fmt(incoming)} = ${fmt(owned)} | ` +
-        `wanted buy qty ${config.autoBuy.targetTotalUsdc} - ${fmt(owned)} = ${fmt(desiredQty)} | trigger < ${trigger}`
-    );
-    console.log(
-      `[autoBuy] buy ad ${STATUS_LABEL[status] || `status ${status}`}${stuck ? ' [below minimum order]' : ''} ` +
-        `(price ${fmt(info.price)}, left ${fmt(info.lastQuantity ?? info.quantity)} USDC)`
-    );
+    const statusSig = [fmt(spendable), fmt(onHold), fmt(incoming), status, stuck, fmt(info.price), fmt(info.lastQuantity ?? info.quantity)].join('|');
+    if (statusSig !== lastStatusSig) {
+      lastStatusSig = statusSig;
+      console.log(
+        `[autoBuy] USDC: spendable ${fmt(spendable)} + sell hold ${fmt(onHold)} + buy incoming ${fmt(incoming)} = ${fmt(owned)} owned | ` +
+          `wanted buy qty ${config.autoBuy.targetTotalUsdc} - ${fmt(owned)} = ${fmt(desiredQty)} | trigger < ${trigger}`
+      );
+      console.log(
+        `[autoBuy] buy ad is ${STATUS_LABEL[status] || `status ${status}`}${stuck ? ' [below minimum order]' : ''} ` +
+          `at ₦${fmt(info.price)}, ${fmt(info.lastQuantity ?? info.quantity)} USDC left`
+      );
+    }
 
     // Needs posting but you already own enough USDC → nothing to do.
     if (needsPost && owned >= trigger) {
@@ -320,14 +355,26 @@ async function runAutoBuyCycle() {
     step = 'fetchLiveBuyAds';
     const marketBuyAds = await fetchLiveBuyAds(20);
     const others = excludeOwnAds(marketBuyAds);
-    const genuine = others.filter(isGenuineBuyer);
+    const reliable = others.filter(isGenuineBuyer);
+    const narrow = reliable.filter((ad) => !spreadOk(ad));
+    const genuine = reliable.filter(spreadOk);
     const matched = genuine.filter(matchesBuyMarketFilters);
+
+    // Say WHO was ignored and WHY, but only when that list changes
+    const ignored = narrow.map(
+      (ad) => `  ignored: ${describeNarrow(ad)} — spread under ₦${spreadNeed().toLocaleString('en-US')}, not real competition`
+    );
+    const ignoredSig = ignored.join('|');
+    if (ignoredSig !== lastIgnoredSig) {
+      lastIgnoredSig = ignoredSig;
+      ignored.forEach((l) => console.log(`[autoBuy]${l}`));
+    }
 
     step = 'computeBuyTarget';
     const decision = computeBuyTarget(matched);
     if (!decision.targetPrice) {
       console.log(
-        `[autoBuy] market: ${marketBuyAds.length} ads, ${genuine.length} genuine, 0 usable (need ≥ ${config.autoBuy.minCompetitorQtyUsdc} USDC and range covering ₦${config.autoBuy.filterFiatNgn}) — skipping`
+        `[autoBuy] market: ${marketBuyAds.length} ads, ${genuine.length} count as competition, 0 usable (need ≥ ${config.autoBuy.minCompetitorQtyUsdc} USDC and range covering ₦${config.autoBuy.filterFiatNgn}) — skipping`
       );
       return { ok: true, action: 'skipped', reason: decision.reason };
     }
@@ -336,14 +383,17 @@ async function runAutoBuyCycle() {
       (ad) => (Number(ad.lastQuantity ?? ad.quantity) || 0) < config.autoBuy.minCompetitorQtyUsdc
     ).length;
     const rangeOut = genuine.length - matched.length - lowQty;
-    console.log(
-      `[autoBuy] market: ${marketBuyAds.length} ads, ${genuine.length} genuine, ${matched.length} usable ` +
-        `(${lowQty} under ${config.autoBuy.minCompetitorQtyUsdc} USDC, ${rangeOut} range excludes ₦${config.autoBuy.filterFiatNgn}) | ` +
-        `top usable: ${decision.topPrices.join(', ')} | avg ${decision.avgTop10}`
-    );
-    console.log(
-      `[autoBuy] target ₦${decision.targetPrice}: ${decision.reason} (+${config.autoBuy.outbidStepNgn})`
-    );
+    const marketSig = [decision.targetPrice, decision.topPrices.join(','), narrow.length, matched.length].join('|');
+    if (marketSig !== lastMarketSig) {
+      lastMarketSig = marketSig;
+      console.log(
+        `[autoBuy] market: ${marketBuyAds.length} ads → ${reliable.length} reliable → ${genuine.length} after limits check ` +
+          `(${narrow.length} narrow limits) → ${matched.length} usable ` +
+          `(${lowQty} under ${config.autoBuy.minCompetitorQtyUsdc} USDC, ${rangeOut} range excludes ₦${config.autoBuy.filterFiatNgn})`
+      );
+      console.log(`[autoBuy] top usable bids: ${decision.topPrices.join(', ')} | top-10 average ${decision.avgTop10}`);
+      console.log(`[autoBuy] my bid ₦${decision.targetPrice}: ${decision.reason} (+₦${config.autoBuy.outbidStepNgn})`);
+    }
 
     step = 'extractPaymentIds';
     const paymentIds = extractPaymentIds(buyAdId, info);

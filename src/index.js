@@ -12,7 +12,8 @@ const decision = require('./managers/decision');
 const executor = require('./managers/executor');
 const buyerMessaging = require('./managers/buyerMessaging');
 
-const priceProbe = require('./managers/priceProbe');
+const { startAutoBuyScheduler } = require('./managers/autoBuyManager');
+const { startBuyOrderMessaging } = require('./managers/buyOrderMessaging');
 
 // ── Health server (lets Render see an open port) ──────────
 function startHealthServer() {
@@ -26,13 +27,6 @@ function startHealthServer() {
   });
   return server;
 }
-
-const { startAutoBuyScheduler } = require('./managers/autoBuyManager');
-const { startBuyOrderMessaging } = require('./managers/buyOrderMessaging');
-
-// inside startup:
-startAutoBuyScheduler();
-startBuyOrderMessaging();
 
 // Pings our own public URL so the free plan does not put us to sleep.
 function startKeepAwake() {
@@ -67,14 +61,11 @@ function recordFailure(label, error) {
 }
 
 // ── Single sell cycle ─────────────────────────────────────
+// Manual mode (Telegram) no longer skips the cycle: with "Sell price: Manual" the
+// price is left alone but the quantity is still kept up to date.
+let lastCycleLine = null;
+
 async function runCycle() {
-  console.log('[cycle] start');
-
-  if (telegram.isManual()) {
-    console.log('[cycle] manual mode — skipped');
-    return;
-  }
-
   let spendable;
   let sellCycleResult;
 
@@ -90,7 +81,9 @@ async function runCycle() {
     if (!sellCycleResult.ok) {
       const soft = ['no_genuine_competitor', 'no_ads_returned'];
       if (soft.includes(sellCycleResult.reason)) {
-        console.log(`[cycle] skipped: ${sellCycleResult.reason}`);
+        const line = `[cycle] nothing to follow right now: ${sellCycleResult.reason}`;
+        if (line !== lastCycleLine) console.log(line);
+        lastCycleLine = line;
       } else {
         recordFailure(
           'sellManager',
@@ -140,9 +133,13 @@ async function runCycle() {
     recordFailure('Ad 2 edit', ad2Exec.reason || ad2Exec.error || 'unknown');
   }
 
-  console.log(
-    `[cycle] ad 1: ${ad1Exec.action || ad1Exec.reason} | ad 2: ${ad2Exec.action || ad2Exec.reason} | spendable ${Number(spendable).toFixed(2)} | failures ${consecutiveFailures}`
-  );
+  // One summary line, printed only when the outcome changes (the [ad1]/[ad2] lines
+  // already explain what happened and why)
+  const cycleLine =
+    `[cycle] ad 1: ${ad1Exec.action || ad1Exec.reason} | ad 2: ${ad2Exec.action || ad2Exec.reason}` +
+    (consecutiveFailures ? ` | failures in a row: ${consecutiveFailures}` : '');
+  if (cycleLine !== lastCycleLine) console.log(cycleLine);
+  lastCycleLine = cycleLine;
 
   if (ad1Exec.ok && ad2Exec.ok) {
     resetFailures();
@@ -200,8 +197,8 @@ async function pollOrders() {
         await announceOrder(order);
       }
 
-      // Auto-messages pause in Manual mode
-      if (msgMode !== 'off' && !telegram.isManual()) {
+      // Buyer messages keep running in Manual mode (only prices are manual)
+      if (msgMode !== 'off') {
         const r = await buyerMessaging.sendInitialMessages(order);
         if (r.reason === 'gave_up' && r.error) {
           await telegram.send(
@@ -299,7 +296,10 @@ async function main() {
   pollOrders();
   orderTimer = setInterval(pollOrders, ORDER_POLL_SECONDS * 1000);
   console.log(`[startup] order polling every ${ORDER_POLL_SECONDS}s`);
-    priceProbe.start();
+
+  // 4b. Auto-buy and buy-order messaging
+  startAutoBuyScheduler();
+  startBuyOrderMessaging();
 
   // 5. Daily report check every 30s
   setInterval(maybeSendDailyReport, 30 * 1000);

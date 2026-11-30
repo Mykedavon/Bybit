@@ -5,7 +5,17 @@
 // Safety-floor selection is handled by decision.js.
 
 const { fetchLiveSellAds } = require('../bybit/market');
+const { spreadNeed, spreadOk, describeNarrow } = require('./limitFilter');
 const config = require('../config');
+
+// Sell-price Manual mode (Telegram button): the market is not even fetched.
+function sellPriceManual() {
+  try {
+    return require('../telegram/bot').isSellPriceManual();
+  } catch (_) {
+    return false;
+  }
+}
 
 // ── Filter: is this ad from a genuine competitor? ─────────
 function isGenuine(ad) {
@@ -20,13 +30,15 @@ function isGenuine(ad) {
 }
 
 // ── Bulk competitor: enough USDC AND a big enough max order limit ──
-// An ad with 150+ USDC but a max order of only ₦100,000 is not a real bulk seller.
-// BULK_MIN_MAX_ORDER_NGN (env, default 500000) is the smallest max order limit
+// An ad with 150+ USDC but a tiny max order is not a real bulk seller.
+// BULK_MIN_MAX_ORDER_NGN (env, default 100000) is the smallest max order limit
 // (in naira) an ad must allow to count as a bulk competitor. Set 0 to turn it off.
 // If Bybit does not report a max limit for an ad, the ad is kept.
 function bulkMinMaxOrder() {
-  const v = Number(process.env.BULK_MIN_MAX_ORDER_NGN);
-  return Number.isFinite(v) && v >= 0 ? v : 500000;
+  const raw = process.env.BULK_MIN_MAX_ORDER_NGN;
+  if (raw === undefined || raw === '') return 100000;
+  const v = Number(raw);
+  return Number.isFinite(v) && v >= 0 ? v : 100000;
 }
 
 function maxOrderOk(ad) {
@@ -93,46 +105,30 @@ function computeTarget(competitorPool) {
   };
 }
 
-// ── Optional: print the market list (set LOG_MARKET_ADS=true) ──
-// Prints only when the list changes, so the console is not flooded.
-let lastMarketSig = null;
+// ── Logging: print only when something changed ───────────
+let lastCountsLine = null;
+let lastIgnoredSig = null;
 
-function logMarketAds(marketAds) {
-  const on = String(process.env.LOG_MARKET_ADS || '').toLowerCase() === 'true';
-  if (!on) return;
-
-  const myIds = [config.ads.sellAd1Id, config.ads.sellAd2Id].map(String);
-  const rows = [...marketAds]
-    .filter((ad) => Number.isFinite(Number(ad.price)))
-    .sort((a, b) => Number(a.price) - Number(b.price))
-    .slice(0, 10);
-
-  const sig = rows
-    .map((ad) => `${ad.id}:${ad.price}:${Math.round(Number(ad.quantity) || 0)}:${ad.maxAmount}:${ad.orderBookLevel}:${ad.discountAd}:${ad.lastPrice}:${ad.isOnline}`)
-    .join('|');
-  if (sig === lastMarketSig) return;
-  lastMarketSig = sig;
-
-  console.log('[market list] latest 10 sell ads (cheapest first):');
-  rows.forEach((ad, i) => {
-    const mine = myIds.includes(String(ad.id));
-    const rate = Number(ad.completionRate);
-    const ok =
-      (Number(ad.completionRate) || 0) >= config.competitor.minCompletionRate &&
-      (Number(ad.recentOrders) || 0) >= config.competitor.minOrders30d;
-    const max = Number(ad.maxAmount);
-    console.log(
-      `  ${String(i + 1).padStart(2)}. ₦${Number(ad.price).toFixed(2)} | ${String(Math.round(Number(ad.quantity) || 0)).padStart(5)} USDC | ` +
-        `max ₦${max ? max.toLocaleString('en-US') : '?'} | ` +
-        `[online ${ad.isOnline}, lvl ${ad.orderBookLevel}, disc ${ad.discountAd}/${ad.discountRate}, last ${ad.lastPrice}, rec ${ad.recommend}, blk ${ad.blocked}/${ad.ban}/${ad.baned}] | ` +
-        `${mine ? 'YOUR AD' : (ad.nickName || 'unknown')}` +
-        (mine ? '' : ` | ${Number.isFinite(rate) ? rate : '?'}% done, ${ad.recentOrders ?? '?'} orders${ok ? '' : ' (filtered out)'}`)
-    );
-  });
+function logOnChange(line) {
+  if (line !== lastCountsLine) {
+    console.log(line);
+    lastCountsLine = line;
+  }
 }
 
 // ── Main cycle: fetch, filter, prepare candidates ────────
 async function runSellCycle() {
+  // Manual sell price: the bot does not look at the market or change prices.
+  if (sellPriceManual()) {
+    logOnChange('[market] sell price is in MANUAL mode — market not checked, prices left to you');
+    return {
+      ok: true,
+      manual: true,
+      ad1: { adId: config.ads.sellAd1Id, targetPrice: null, candidates: [], reason: 'manual_price' },
+      ad2: { adId: config.ads.sellAd2Id, targetPrice: null, candidates: [], reason: 'manual_price' },
+    };
+  }
+
   let marketAds;
   try {
     marketAds = await fetchLiveSellAds();
@@ -148,23 +144,16 @@ async function runSellCycle() {
     return { ok: false, reason: 'no_ads_returned' };
   }
 
-  logMarketAds(marketAds);
-
-  // Are our own ads in Bybit's market list? (Bybit hides ads priced too far below
-  // the rest of the market; a hidden ad is missing from this list.)
-  const listedIds = new Set(marketAds.map((ad) => String(ad.id)));
-  const listedPrices = marketAds.map((ad) => Number(ad.price)).filter((n) => Number.isFinite(n));
-  const visibility = {
-    ad1: listedIds.has(String(config.ads.sellAd1Id)),
-    ad2: listedIds.has(String(config.ads.sellAd2Id)),
-    listedMax: listedPrices.length ? Math.max(...listedPrices) : 0,
-  };
-
   // Exclude own ads
   const competitors = excludeOwnAds(marketAds);
 
-  // Filter genuine competitors
-  const genuine = competitors.filter(isGenuine);
+  // 1) reliable trader (completion rate + recent orders)
+  const reliable = competitors.filter(isGenuine);
+  const unreliable = competitors.length - reliable.length;
+
+  // 2) real order range (max limit - min limit wide enough)
+  const narrow = reliable.filter((ad) => !spreadOk(ad));
+  const genuine = reliable.filter(spreadOk);
 
   if (genuine.length === 0) {
     return { ok: false, reason: 'no_genuine_competitor' };
@@ -181,30 +170,33 @@ async function runSellCycle() {
   const droppedByLimit = bulkByQty.filter((ad) => !maxOrderOk(ad));
   const needMax = bulkMinMaxOrder();
 
-  console.log(
-    `[sell] ${competitors.length} competitors → ${genuine.length} genuine → ${bulkPool.length} bulk ` +
-      `(≥ ${config.pricing.bulkMinQuantity} USDC${needMax ? ` and max order ≥ ₦${needMax.toLocaleString('en-US')}` : ''}) | ` +
-      `your ads in market list: ad 1 ${visibility.ad1 ? 'yes' : 'NO'}, ad 2 ${visibility.ad2 ? 'yes' : 'NO'}`
+  logOnChange(
+    `[market] ${marketAds.length} ads → ${competitors.length} competitors → ${genuine.length} count as competition ` +
+      `(${unreliable} unreliable, ${narrow.length} narrow limits) → ${bulkPool.length} bulk for ad 2 ` +
+      `(≥ ${config.pricing.bulkMinQuantity} USDC${needMax ? ` and max limit ≥ ₦${needMax.toLocaleString('en-US')}` : ''})`
   );
 
-  if (droppedByLimit.length > 0) {
-    console.log(
-      `[sell] ad 2 ignores ${droppedByLimit.length} small-limit ad(s): ` +
-        droppedByLimit
-          .slice(0, 5)
-          .map(
-            (ad) =>
-              `${Number(ad.price)} (${Math.round(Number(ad.quantity))} USDC, max ₦${Number(ad.maxAmount).toLocaleString('en-US')})`
-          )
-          .join(', ')
+  // Say WHO was ignored and WHY, but only when that list changes
+  const ignored = [];
+  for (const ad of narrow) {
+    ignored.push(`  ignored for both ads: ${describeNarrow(ad)} — spread under ₦${spreadNeed().toLocaleString('en-US')}`);
+  }
+  for (const ad of droppedByLimit) {
+    ignored.push(
+      `  ignored for ad 2: ${ad.nickName || 'unknown'} ₦${Number(ad.price)} ` +
+        `(${Math.round(Number(ad.quantity))} USDC, max limit ₦${Number(ad.maxAmount).toLocaleString('en-US')} is under ₦${needMax.toLocaleString('en-US')})`
     );
+  }
+  const ignoredSig = ignored.join('|');
+  if (ignoredSig !== lastIgnoredSig) {
+    lastIgnoredSig = ignoredSig;
+    ignored.forEach((l) => console.log(l));
   }
 
   const ad2Target = computeTarget(bulkPool);
 
   return {
     ok: true,
-    visibility,
 
     ad1: {
       adId: config.ads.sellAd1Id,
@@ -220,6 +212,7 @@ async function runSellCycle() {
 
 module.exports = {
   isGenuine,
+  maxOrderOk,
   excludeOwnAds,
   sortByPrice,
   buildCandidates,
