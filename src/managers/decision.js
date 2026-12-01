@@ -249,9 +249,12 @@ function dropOutliers(candidates, lines) {
 // TIE_MIN_RATE_PCT (default 99, strictly above), we undercut that price by
 // TIE_UNDERCUT_NGN (default 0.01) and check again. The lowest allowed price is never
 // broken. TIE_UNDERCUT_NGN=0 turns this off.
-function avoidTie(price, candidates, lowerBound, lines) {
+// opts.minRatePct / opts.inclusive: ad 3 uses "99% or more" instead of "above 99%".
+function avoidTie(price, candidates, lowerBound, lines, opts = {}) {
   const step = envNum('TIE_UNDERCUT_NGN', 0.01);
-  const minRate = envNum('TIE_MIN_RATE_PCT', 99) / 100;
+  const minRate = (opts.minRatePct !== undefined ? opts.minRatePct : envNum('TIE_MIN_RATE_PCT', 99)) / 100;
+  const inclusive = Boolean(opts.inclusive);
+  const rateOk = (r) => (inclusive ? Number(r) >= minRate - 1e-9 : Number(r) > minRate + 1e-9);
   if (!step || !Array.isArray(candidates)) return price;
 
   let p = Number(price);
@@ -259,7 +262,7 @@ function avoidTie(price, candidates, lowerBound, lines) {
     const tied = candidates.find(
       (c) =>
         Math.abs(Number(c.competitor.price) - p) < 0.005 &&
-        Number(c.competitor.rate) > minRate + 1e-9
+        rateOk(c.competitor.rate)
     );
     if (!tied) break;
 
@@ -267,12 +270,12 @@ function avoidTie(price, candidates, lowerBound, lines) {
     const rate = (Number(tied.competitor.rate) * 100).toFixed(1);
     if (next < lowerBound - 1e-9) {
       lines.push(
-        `same price as ${tied.competitor.price} (rated ${rate}%, above ${(minRate * 100).toFixed(0)}%) but ${fmt(next)} would break the lowest allowed ${fmt(lowerBound)} → staying at ${fmt(p)}`
+        `same price as ${tied.competitor.price} (rated ${rate}%, ${inclusive ? 'at least' : 'above'} ${(minRate * 100).toFixed(0)}%) but ${fmt(next)} would break the lowest allowed ${fmt(lowerBound)} → staying at ${fmt(p)}`
       );
       break;
     }
     lines.push(
-      `${fmt(p)} equals ${tied.competitor.price} (rated ${rate}%, above ${(minRate * 100).toFixed(0)}%) → undercutting ₦${step} more → ${fmt(next)}`
+      `${fmt(p)} equals ${tied.competitor.price} (rated ${rate}%, ${inclusive ? 'at least' : 'above'} ${(minRate * 100).toFixed(0)}%) → undercutting ₦${step} more → ${fmt(next)}`
     );
     p = next;
   }
@@ -355,7 +358,35 @@ function selectSafeTarget(
     lines.push(
       `following ₦${chosen.competitor.price} (${chosen.competitor.nickName}, ${Math.round(chosen.competitor.quantity)} USDC) → undercut ₦${fmt(config.pricing.undercutNgn)} → ₦${fmt(chosen.targetPrice)}`
     );
-    const finalPrice = avoidTie(chosen.targetPrice, candidates, lowerBound, lines);
+    // Ad 3 rule: when the competitor I follow sits at exactly MY current price, only
+    // undercut if one of them is rated at least AD3_TIE_MIN_RATE_PCT (default 99).
+    // If every one of them is rated lower, I rank above them at the same price,
+    // so my price stays where it is.
+    const ad3 = ctx.ad3 || null;
+    const tieOpts = ad3 ? { minRatePct: ad3.minRatePct, inclusive: true } : {};
+    if (ad3 && Math.abs(Number(chosen.competitor.price) - Number(ad3.currentPrice)) < 0.005) {
+      const sameSpot = candidates.filter(
+        (c) => Math.abs(Number(c.competitor.price) - Number(ad3.currentPrice)) < 0.005
+      );
+      const strong = sameSpot.filter((c) => Number(c.competitor.rate) >= ad3.minRatePct / 100 - 1e-9);
+      const rates = sameSpot.map((c) => `${c.competitor.nickName} ${(Number(c.competitor.rate) * 100).toFixed(1)}%`).join(', ');
+      if (strong.length === 0 && Number(ad3.currentPrice) >= lowerBound - 1e-9) {
+        lines.push(
+          `₦${fmt(ad3.currentPrice)} equals my price and every seller there is rated under ${ad3.minRatePct}% (${rates}) ` +
+            `→ I rank above them at the same price → keeping ₦${fmt(ad3.currentPrice)}, no undercut`
+        );
+        return {
+          targetPrice: Number(ad3.currentPrice),
+          cheapest: chosen.competitor,
+          candidates,
+          reason: 'ad3_hold_equal_price',
+        };
+      }
+      lines.push(
+        `₦${fmt(ad3.currentPrice)} equals my price and a seller there is rated ${ad3.minRatePct}% or more (${rates}) → undercutting`
+      );
+    }
+    const finalPrice = avoidTie(chosen.targetPrice, candidates, lowerBound, lines, tieOpts);
 
     return {
       targetPrice: finalPrice,
@@ -371,7 +402,7 @@ function selectSafeTarget(
   );
 
   return {
-    targetPrice: avoidTie(lowerBound, candidates, lowerBound, lines),
+    targetPrice: avoidTie(lowerBound, candidates, lowerBound, lines, ctx.ad3 ? { minRatePct: ctx.ad3.minRatePct, inclusive: true } : {}),
     cheapest: null,
     candidates,
     reason: 'safety_floor_fallback',
@@ -615,10 +646,23 @@ async function evaluateBothAds(sellCycleResult, spendable) {
   await sleep(400);
   const ad2State = await getAdState(config.ads.sellAd2Id);
 
+  // Ad 3 (optional): bank-transfer ad that competes only with sellers sharing its payment methods
+  const ad3Id = String(process.env.SELL_AD_3_ID || '').trim();
+  let ad3State = null;
+  if (ad3Id) {
+    await sleep(400);
+    ad3State = await getAdState(ad3Id);
+  }
+  const ad3ExtraFloor = envNum('AD3_EXTRA_FLOOR_NGN', 10);
+  const ad3Margin = Number((margins.ad2Margin + ad3ExtraFloor).toFixed(2));
+  const ad3Floor = ad2Floor === null ? null : Number((ad2Floor + ad3ExtraFloor).toFixed(2));
+
   const ad1Lines = [];
   const ad2Lines = [];
+  const ad3Lines = [];
   let ad1Target = null;
   let separatedAd2Target = null;
+  let ad3Target = null;
 
   if (!priceManual) {
     // Ad 1: first safely undercuttable competitor (tiny far-cheaper ads forfeited).
@@ -653,9 +697,26 @@ async function evaluateBothAds(sellCycleResult, spendable) {
 
     // Safety net: keep Ad 2 separated from Ad 1.
     separatedAd2Target = separateTargets(ad1Target, ad2Target, ad2Lines);
+
+    // Ad 3: follow the cheapest seller who shares ad 3's payment methods
+    if (ad3State) {
+      ad3Target = selectSafeTarget(
+        sellCycleResult.ad3,
+        ad3Floor,
+        'Ad 3',
+        null,
+        true,
+        ad3Lines,
+        {
+          floorNote: `ad 3 floor ₦${fmt(ad3Floor)} = recent buys avg ₦${fmt(weightedAvg)} + ad 2 margin ₦${margins.ad2Margin} + extra ₦${ad3ExtraFloor}`,
+          ad3: { currentPrice: ad3State.price, minRatePct: envNum('AD3_TIE_MIN_RATE_PCT', 99) },
+        }
+      );
+    }
   } else {
     ad1Lines.push('sell price is MANUAL: price untouched, only quantity is kept in step with your balance');
     ad2Lines.push('sell price is MANUAL: price untouched, only quantity is kept in step with your balance');
+    ad3Lines.push('sell price is MANUAL: price untouched, only quantity is kept in step with your balance');
   }
 
   const ad1Decision = decideForAd(ad1State, ad1Target, spendable, ad1Floor, priceManual);
@@ -664,11 +725,19 @@ async function evaluateBothAds(sellCycleResult, spendable) {
   emitAdLog('ad1', ad1Lines, ad1Decision, { weightedAvg, margin: margins.ad1Margin });
   emitAdLog('ad2', ad2Lines, ad2Decision, { weightedAvg, margin: margins.ad2Margin });
 
+  let ad3Decision = null;
+  if (ad3State) {
+    ad3Decision = decideForAd(ad3State, ad3Target, spendable, ad3Floor, priceManual);
+    emitAdLog('ad3', ad3Lines, ad3Decision, { weightedAvg, margin: ad3Margin });
+  }
+
   return {
     ad1: ad1Decision,
     ad2: ad2Decision,
+    ad3: ad3Decision,
     ad1State,
     ad2State,
+    ad3State,
     floor: ad2Floor,
     ad1Floor,
     ad2Floor,

@@ -25,6 +25,7 @@ const fmt2 = (n) => (Number.isFinite(Number(n)) ? Number(n).toFixed(2) : 'n/a');
 const adTag = (adId) =>
   String(adId) === String(config.ads.sellAd1Id) ? 'ad1'
     : String(adId) === String(config.ads.sellAd2Id) ? 'ad2'
+    : String(adId) === String(process.env.SELL_AD_3_ID || '').trim() ? 'ad3'
     : `ad ${adId}`;
 // Plain-words reason for the "how" line
 function plainError(msg) {
@@ -409,7 +410,8 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
 
     if (msg.includes('90043')) {
       // Bybit wants a wider gap between your two ads; the next cycle uses one
-      noteCollision();
+      // (ad 3 sits far from ad 1 and ad 2, so it never widens that gap)
+      if (tag !== 'ad3') noteCollision();
       return { ok: false, adId, reason: 'price_collision', error: msg };
     }
 

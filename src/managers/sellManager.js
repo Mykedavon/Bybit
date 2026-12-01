@@ -5,6 +5,8 @@
 // Safety-floor selection is handled by decision.js.
 
 const { fetchLiveSellAds } = require('../bybit/market');
+const { client } = require('../bybit/client');
+const { scheduleP2P } = require('../bybit/p2pRaw');
 const { spreadNeed, spreadOk, describeNarrow } = require('./limitFilter');
 const config = require('../config');
 
@@ -49,9 +51,14 @@ function maxOrderOk(ad) {
   return max >= need;
 }
 
+// Ad 3 is optional: set SELL_AD_3_ID in the env to switch it on.
+function ad3Id() {
+  return String(process.env.SELL_AD_3_ID || '').trim();
+}
+
 // ── Exclude your own ads from the competitor list ─────────
 function excludeOwnAds(ads) {
-  const myIds = [config.ads.sellAd1Id, config.ads.sellAd2Id]
+  const myIds = [config.ads.sellAd1Id, config.ads.sellAd2Id, ad3Id()]
     .filter(Boolean)
     .map(String);
 
@@ -105,6 +112,148 @@ function computeTarget(competitorPool) {
   };
 }
 
+// ── Ad 3: only compete with sellers who share ad 3's payment methods ──
+// 1. Read ad 3's own payment method type IDs from the ad itself (cached 10 min).
+//    AD3_PAYMENT_TYPE_IDS="14,377" overrides this if you ever need to.
+// 2. Fetch AD3_FETCH_COUNT (default 100) sell ads - the normal list is too short once
+//    ads without your banks are thrown away.
+// 3. Keep ads that are reliable, have wide enough limits, and accept at least one of
+//    ad 3's payment method type IDs.
+const AD3_PAY_CACHE_MS = 10 * 60 * 1000;
+let ad3Pay = { ids: null, at: 0 };
+let lastAd3Sig = null;
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+const run = (fn) => (typeof scheduleP2P === 'function' ? scheduleP2P(fn) : fn());
+
+async function callWithRetry(label, fn, attempts = 4) {
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      const res = await run(fn);
+      const code = res && (res.ret_code ?? res.retCode);
+      if (code === 10006 && i < attempts) {
+        const d = 3000 * i + Math.floor(Math.random() * 700);
+        console.log(`[ad3] ${label} rate limited, retry ${i}/${attempts - 1} in ${(d / 1000).toFixed(1)}s`);
+        await sleepMs(d);
+        continue;
+      }
+      if (code !== undefined && code !== 0) {
+        throw new Error(`${res.ret_msg ?? res.retMsg ?? 'error'} (ErrCode: ${code})`);
+      }
+      return res;
+    } catch (err) {
+      const limited = err.code === 10006 || String(err.message || '').includes('10006');
+      if (!limited || i === attempts) throw err;
+      const d = 3000 * i + Math.floor(Math.random() * 700);
+      console.log(`[ad3] ${label} rate limited (thrown), retry ${i}/${attempts - 1} in ${(d / 1000).toFixed(1)}s`);
+      await sleepMs(d);
+    }
+  }
+}
+
+async function getAd3PaymentTypes() {
+  const override = String(process.env.AD3_PAYMENT_TYPE_IDS || '')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (override.length) return override;
+
+  if (ad3Pay.ids && Date.now() - ad3Pay.at < AD3_PAY_CACHE_MS) return ad3Pay.ids;
+
+  const res = await callWithRetry('read ad 3', () => client.getAdInfo(ad3Id()));
+  const info = res.result || res;
+
+  let ids = Array.isArray(info.payments) ? info.payments.map(String).filter(Boolean) : [];
+  if (ids.length === 0 && Array.isArray(info.paymentTerms)) {
+    ids = info.paymentTerms
+      .map((t) => (t && t.paymentType !== undefined && t.paymentType !== null ? String(t.paymentType) : ''))
+      .filter(Boolean);
+  }
+  ids = [...new Set(ids)];
+  if (ids.length === 0) throw new Error('ad 3 has no payment method type IDs');
+
+  ad3Ids_log(ids, info);
+  ad3Pay = { ids, at: Date.now() };
+  return ids;
+}
+
+let lastPayLog = null;
+function ad3Ids_log(ids, info) {
+  const sig = ids.join(',');
+  if (sig === lastPayLog) return;
+  lastPayLog = sig;
+  const terms = Array.isArray(info.paymentTerms)
+    ? info.paymentTerms.map((t) => `${t.id}(type ${t.paymentType}${t.bankName ? `, ${t.bankName}` : ''})`).join(', ')
+    : 'n/a';
+  console.log(`[ad3] my payment method type IDs (from the ad itself): ${ids.join(', ')} | payment accounts on the ad: ${terms}`);
+}
+
+async function buildAd3Target() {
+  const empty = (reason) => ({ adId: ad3Id(), targetPrice: null, candidates: [], reason });
+  try {
+    const myTypes = await getAd3PaymentTypes();
+
+    const size = Math.min(300, Math.max(20, Number(process.env.AD3_FETCH_COUNT) || 100));
+    const res = await callWithRetry('market list', () =>
+      client.getOnlineAds({
+        tokenId: config.market.coin,
+        currencyId: config.market.fiat,
+        side: '1',
+        size: String(size),
+      })
+    );
+    const items = (res.result || res).items || [];
+    const ads = items.map((ad) => {
+      const raw = Number(ad.recentExecuteRate);
+      const rate = Number.isNaN(raw) ? 0 : raw;
+      return {
+        ...ad,
+        completionRate: rate > 1 ? rate / 100 : rate,
+        recentOrders: Number(ad.recentOrderNum) || 0,
+        quantity: Number(ad.lastQuantity ?? ad.quantity) || 0,
+      };
+    });
+
+    const competitors = excludeOwnAds(ads);
+    const reliable = competitors.filter(isGenuine);
+    const wide = reliable.filter(spreadOk);
+    const mine = new Set(myTypes);
+    const sameMethod = wide.filter(
+      (ad) => Array.isArray(ad.payments) && ad.payments.some((p) => mine.has(String(p)))
+    );
+
+    const target = computeTarget(sameMethod);
+
+    const cheapest = sameMethod.length
+      ? sameMethod.reduce((m, a) => (Number(a.price) < Number(m.price) ? a : m))
+      : null;
+    const sig = [ads.length, sameMethod.length, cheapest ? cheapest.price : '-', myTypes.join(',')].join('|');
+    if (sig !== lastAd3Sig) {
+      lastAd3Sig = sig;
+      console.log(
+        `[ad3] market: ${ads.length} ads read → ${competitors.length} competitors → ${reliable.length} reliable → ` +
+          `${wide.length} wide limits → ${sameMethod.length} accept my payment methods (type IDs ${myTypes.join(', ')})` +
+          (cheapest ? ` | cheapest of them ₦${Number(cheapest.price)} (${cheapest.nickName || 'unknown'})` : '')
+      );
+      if (sameMethod.length === 0) {
+        console.log('[ad3] no seller shares my payment methods in the ads read — price left alone (raise AD3_FETCH_COUNT if this looks wrong)');
+      }
+      // Safety check: if nearly every ad matches, the IDs are probably too generic to tell banks apart
+      if (wide.length >= 10 && sameMethod.length / wide.length > 0.9) {
+        console.log(
+          `[ad3] WARNING: ${sameMethod.length} of ${wide.length} ads match — my payment type ID(s) may be a generic one (like "Bank Transfer") ` +
+            'that cannot separate your banks from others. Check this before trusting the price.'
+        );
+      }
+    }
+
+    return { adId: ad3Id(), ...target };
+  } catch (err) {
+    console.log(`[ad3] could not build the ad 3 market this cycle: ${err.message}`);
+    return empty('ad3_market_unavailable');
+  }
+}
+
 // ── Logging: print only when something changed ───────────
 let lastCountsLine = null;
 let lastIgnoredSig = null;
@@ -126,6 +275,7 @@ async function runSellCycle() {
       manual: true,
       ad1: { adId: config.ads.sellAd1Id, targetPrice: null, candidates: [], reason: 'manual_price' },
       ad2: { adId: config.ads.sellAd2Id, targetPrice: null, candidates: [], reason: 'manual_price' },
+      ad3: ad3Id() ? { adId: ad3Id(), targetPrice: null, candidates: [], reason: 'manual_price' } : null,
     };
   }
 
@@ -207,6 +357,8 @@ async function runSellCycle() {
       adId: config.ads.sellAd2Id,
       ...ad2Target,
     },
+
+    ad3: ad3Id() ? await buildAd3Target() : null,
   };
 }
 

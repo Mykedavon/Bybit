@@ -107,6 +107,10 @@ async function runCycle() {
 
   const ad1Exec = await executor.applyDecision(evalResult.ad1, evalResult.ad1State);
   const ad2Exec = await executor.applyDecision(evalResult.ad2, evalResult.ad2State);
+  // Ad 3 is optional (only when SELL_AD_3_ID is set)
+  const ad3Exec = evalResult.ad3
+    ? await executor.applyDecision(evalResult.ad3, evalResult.ad3State)
+    : null;
 
   if (evalResult.ad1.action === 'BLOCK' && evalResult.ad1.reason === 'below_profit_floor') {
     await telegram.sendProfitFloorWarning(
@@ -132,16 +136,20 @@ async function runCycle() {
   if (!ad2Exec.ok) {
     recordFailure('Ad 2 edit', ad2Exec.reason || ad2Exec.error || 'unknown');
   }
+  if (ad3Exec && !ad3Exec.ok) {
+    recordFailure('Ad 3 edit', ad3Exec.reason || ad3Exec.error || 'unknown');
+  }
 
   // One summary line, printed only when the outcome changes (the [ad1]/[ad2] lines
   // already explain what happened and why)
   const cycleLine =
     `[cycle] ad 1: ${ad1Exec.action || ad1Exec.reason} | ad 2: ${ad2Exec.action || ad2Exec.reason}` +
+    (ad3Exec ? ` | ad 3: ${ad3Exec.action || ad3Exec.reason}` : '') +
     (consecutiveFailures ? ` | failures in a row: ${consecutiveFailures}` : '');
   if (cycleLine !== lastCycleLine) console.log(cycleLine);
   lastCycleLine = cycleLine;
 
-  if (ad1Exec.ok && ad2Exec.ok) {
+  if (ad1Exec.ok && ad2Exec.ok && (!ad3Exec || ad3Exec.ok)) {
     resetFailures();
   }
 
