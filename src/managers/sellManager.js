@@ -151,6 +151,85 @@ async function callWithRetry(label, fn, attempts = 4) {
   }
 }
 
+// One wide read of the sell market (up to 300 ads), shared by ad 3 and the ad 2
+// follow mode so they do not each cost an API call. Cached for 20 seconds.
+let wideCache = { at: 0, ads: null };
+
+async function readWideMarket() {
+  if (wideCache.ads && Date.now() - wideCache.at < 20 * 1000) return wideCache.ads;
+
+  const size = Math.min(300, Math.max(20, Number(process.env.AD3_FETCH_COUNT) || 100));
+  const res = await callWithRetry('market list', () =>
+    client.getOnlineAds({
+      tokenId: config.market.coin,
+      currencyId: config.market.fiat,
+      side: '1',
+      size: String(size),
+    })
+  );
+  const items = (res.result || res).items || [];
+  const ads = items.map((ad) => {
+    const raw = Number(ad.recentExecuteRate);
+    const rate = Number.isNaN(raw) ? 0 : raw;
+    return {
+      ...ad,
+      completionRate: rate > 1 ? rate / 100 : rate,
+      recentOrders: Number(ad.recentOrderNum) || 0,
+      quantity: Number(ad.lastQuantity ?? ad.quantity) || 0,
+    };
+  });
+  wideCache = { at: Date.now(), ads };
+  return ads;
+}
+
+// ── Ad 2 follow mode ──────────────────────────────────────
+// AD2_FOLLOW=true and AD2_FOLLOW_USERNAME=<their nickname>: ad 2 ignores the normal
+// competitor rules and prices itself just under that one seller's ad.
+// The seller is looked up by nickname (not case sensitive) in the wide market read.
+async function findFollowTarget() {
+  const on = String(process.env.AD2_FOLLOW || '').trim().toLowerCase() === 'true';
+  if (!on) return null;
+
+  const name = String(process.env.AD2_FOLLOW_USERNAME || '').trim();
+  if (!name) {
+    return { enabled: true, username: '', found: false, reason: 'AD2_FOLLOW is true but AD2_FOLLOW_USERNAME is empty' };
+  }
+
+  let ads;
+  try {
+    ads = await readWideMarket();
+  } catch (err) {
+    return { enabled: true, username: name, found: false, reason: `the market could not be read (${err.message})` };
+  }
+
+  const matches = excludeOwnAds(ads)
+    .filter((a) => String(a.nickName || '').trim().toLowerCase() === name.toLowerCase())
+    .filter((a) => Number(a.price) > 0)
+    .sort((a, b) => Number(a.price) - Number(b.price));
+
+  if (matches.length === 0) {
+    return {
+      enabled: true,
+      username: name,
+      found: false,
+      adsRead: ads.length,
+      reason: `"${name}" has no online ad among the ${ads.length} ads read`,
+    };
+  }
+
+  const ad = matches[0];
+  return {
+    enabled: true,
+    username: name,
+    found: true,
+    adsRead: ads.length,
+    adCount: matches.length,
+    price: Number(ad.price),
+    quantity: Number(ad.quantity) || 0,
+    rate: Number(ad.completionRate) || 0,
+  };
+}
+
 async function getAd3PaymentTypes() {
   const override = String(process.env.AD3_PAYMENT_TYPE_IDS || '')
     .split(',')
@@ -193,26 +272,7 @@ async function buildAd3Target() {
   try {
     const myTypes = await getAd3PaymentTypes();
 
-    const size = Math.min(300, Math.max(20, Number(process.env.AD3_FETCH_COUNT) || 100));
-    const res = await callWithRetry('market list', () =>
-      client.getOnlineAds({
-        tokenId: config.market.coin,
-        currencyId: config.market.fiat,
-        side: '1',
-        size: String(size),
-      })
-    );
-    const items = (res.result || res).items || [];
-    const ads = items.map((ad) => {
-      const raw = Number(ad.recentExecuteRate);
-      const rate = Number.isNaN(raw) ? 0 : raw;
-      return {
-        ...ad,
-        completionRate: rate > 1 ? rate / 100 : rate,
-        recentOrders: Number(ad.recentOrderNum) || 0,
-        quantity: Number(ad.lastQuantity ?? ad.quantity) || 0,
-      };
-    });
+    const ads = await readWideMarket();
 
     const competitors = excludeOwnAds(ads);
     const reliable = competitors.filter(isGenuine);
@@ -356,6 +416,7 @@ async function runSellCycle() {
     ad2: {
       adId: config.ads.sellAd2Id,
       ...ad2Target,
+      follow: await findFollowTarget(),
     },
 
     ad3: ad3Id() ? await buildAd3Target() : null,

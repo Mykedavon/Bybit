@@ -698,6 +698,39 @@ async function evaluateBothAds(sellCycleResult, spendable) {
     // Safety net: keep Ad 2 separated from Ad 1.
     separatedAd2Target = separateTargets(ad1Target, ad2Target, ad2Lines);
 
+    // Follow mode (AD2_FOLLOW=true): ad 2 chases one named seller and ignores the
+    // normal competitor rules and the ad 1 gap. The profit floor still applies.
+    const follow = sellCycleResult.ad2 && sellCycleResult.ad2.follow;
+    if (follow && follow.enabled) {
+      if (follow.found) {
+        const step = envNum('AD2_FOLLOW_UNDERCUT_NGN', 0.01);
+        const wanted = Number((follow.price - step).toFixed(2));
+        const atFloor = ad2Floor !== null && ad2Floor !== undefined && wanted < ad2Floor;
+        const price = atFloor ? Number(Number(ad2Floor).toFixed(2)) : wanted;
+
+        ad2Lines.length = 0;
+        ad2Lines.push(
+          `FOLLOW MODE ON: chasing "${follow.username}" at ₦${fmt(follow.price)} ` +
+            `(${Math.round(follow.quantity)} USDC, rated ${(follow.rate * 100).toFixed(1)}%${follow.adCount > 1 ? `, cheapest of ${follow.adCount} ads` : ''}) ` +
+            '— normal competitor rules and the ad 1 gap are ignored'
+        );
+        ad2Lines.push(`target = ₦${fmt(follow.price)} − ₦${fmt(step)} = ₦${fmt(wanted)}`);
+        if (atFloor) {
+          ad2Lines.push(
+            `₦${fmt(wanted)} is below your ad 2 floor ₦${fmt(ad2Floor)} (recent buys avg ₦${fmt(weightedAvg)} + margin ₦${margins.ad2Margin}) → holding at the floor, still above them`
+          );
+        }
+        separatedAd2Target = {
+          targetPrice: price,
+          cheapest: { price: follow.price, nickName: follow.username, quantity: follow.quantity, rate: follow.rate },
+          candidates: [],
+          reason: 'follow_target',
+        };
+      } else {
+        ad2Lines.unshift(`FOLLOW MODE ON but ${follow.reason} → normal rules used this cycle`);
+      }
+    }
+
     // Ad 3: follow the cheapest seller who shares ad 3's payment methods
     if (ad3State) {
       ad3Target = selectSafeTarget(
