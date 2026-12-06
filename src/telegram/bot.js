@@ -86,7 +86,7 @@ async function sendPanel() {
     'Control panel.\n' +
     'Sell price: Manual = you set the price, the bot still updates quantity and messages buyers.\n' +
     'Buy ad: Manual = the bot does not edit the buy ad at all.\n' +
-    'Follow: ON = Ad 2 prices ₦0.01 under the one seller you name (tap, then type their username).';
+    'Follow: ON = Ad 2 prices ₦0.01 under the one seller you name (tap, then type their username, or send /follow username).';
   const msg = await bot.telegram.sendMessage(chatId, text, buildPanel());
   panelMessageId = msg.message_id;
   try { await bot.telegram.pinChatMessage(chatId, msg.message_id); } catch (_) {}
@@ -134,17 +134,36 @@ bot.action('toggle_buy_mode', async (ctx) => {
 // Only the configured chat may use it.
 const fromMyChat = (ctx) => String(ctx.chat && ctx.chat.id) === String(config.telegram.chatId);
 
+// Three ways to name the seller. All of them work in a private chat, a group AND a channel:
+//   1. tap Follow, then send the username as your next message (within 2 minutes)
+//   2. send  /follow username  at any time
+//   3. send  /unfollow  (or tap the button again) to turn it off
+const cleanName = (raw) => {
+  const name = String(raw || '').trim().replace(/^@/, '');
+  return !name || name.length > 60 || /\s{2,}/.test(name) ? '' : name;
+};
+
+function followOn(name) {
+  db.setFollow({ enabled: true, username: name });
+  followPromptId = null;
+  followAwaitingSince = 0;
+  console.log(`[mode] follow → ON, chasing "${name}" (Ad 2 = their price − ₦0.01 while their ad is online)`);
+}
+
+function followOff() {
+  const f = db.getFollow();
+  db.setFollow({ enabled: false });
+  followPromptId = null;
+  followAwaitingSince = 0;
+  console.log(`[mode] follow → OFF (Ad 2 is back on the normal rules; "${f.username}" stays saved)`);
+}
+
 bot.action('toggle_follow', async (ctx) => {
   if (!fromMyChat(ctx)) return ctx.answerCbQuery();
 
-  const f = db.getFollow();
-
   // ON -> OFF: stop following, keep the saved username
-  if (f.enabled) {
-    db.setFollow({ enabled: false });
-    followPromptId = null;
-    followAwaitingSince = 0;
-    console.log(`[mode] follow → OFF (Ad 2 is back on the normal rules; "${f.username}" stays saved)`);
+  if (db.getFollow().enabled) {
+    followOff();
     await ctx.answerCbQuery('Follow: OFF');
     await refreshPanel();
     return;
@@ -152,56 +171,79 @@ bot.action('toggle_follow', async (ctx) => {
 
   // OFF -> ON: ask for the username (a new one replaces the old one)
   await ctx.answerCbQuery('Send the username');
+  const text =
+    'Who should Ad 2 follow? Send their Bybit username as your next message (within 2 minutes), ' +
+    'or send:  /follow username\n' +
+    'While their ad is online, Ad 2 = their price − ₦0.01 (never below your profit floor).';
+
+  // Start listening first, so the answer is caught even if the prompt cannot be sent
+  followAwaitingSince = Date.now();
   try {
-    const prompt = await ctx.reply(
-      'Who should Ad 2 follow? Send their Bybit username in your next message (within 2 minutes).\n' +
-        'While their ad is online, Ad 2 = their price − ₦0.01 (never below your profit floor).',
-      Markup.forceReply().placeholder('Bybit username')
-    );
+    let prompt;
+    try {
+      // A "type here" box: works in private chats and groups
+      prompt = await ctx.reply(text, Markup.forceReply().placeholder('Bybit username'));
+    } catch (_) {
+      // Channels only allow inline keyboards, so send it as plain text
+      prompt = await ctx.reply(text);
+    }
     followPromptId = prompt.message_id;
-    followAwaitingSince = Date.now();
   } catch (err) {
     console.error('[telegram] follow prompt failed:', err.message);
   }
 });
 
-// Accept either a direct reply to the follow prompt OR the next text message within 2 minutes
-bot.on('text', async (ctx, next) => {
-  const isWaiting = Boolean(followPromptId) && Date.now() - followAwaitingSince <= 120000;
-  if (!fromMyChat(ctx) || !isWaiting) {
-    if (followPromptId && Date.now() - followAwaitingSince > 120000) {
-      followPromptId = null;
-      followAwaitingSince = 0;
+// Handles typed text from a chat/group (message) and from a channel (channel_post)
+async function onChatText(ctx, next) {
+  const msg = ctx.message || ctx.channelPost;
+  const text = String((msg && msg.text) || '').trim();
+  if (!msg || !text || !fromMyChat(ctx)) return next();
+
+  // /follow username  and  /unfollow
+  const cmd = text.match(/^\/(follow|unfollow)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+  if (cmd) {
+    if (cmd[1].toLowerCase() === 'unfollow') {
+      followOff();
+      await ctx.reply('Follow is OFF. Ad 2 is back on the normal rules.');
+      await refreshPanel();
+      return;
     }
-    return next();
+    const name = cleanName(cmd[2]);
+    if (!name) {
+      await ctx.reply('Send it like this:  /follow username');
+      return;
+    }
+    followOn(name);
+    await ctx.reply(`Follow is ON. Ad 2 now follows "${name}".`);
+    await refreshPanel();
+    return;
   }
 
-  const rawText = String(ctx.message.text || '').trim();
-  if (rawText.startsWith('/')) {
+  // The answer to the Follow button: the next message within 2 minutes
+  const waiting = followAwaitingSince > 0 && Date.now() - followAwaitingSince <= 120000;
+  if (!waiting) {
+    followAwaitingSince = 0;
     return next();
   }
+  if (text.startsWith('/')) return next();
 
-  const replyTo = ctx.message.reply_to_message;
-  if (replyTo && replyTo.message_id !== followPromptId) {
-    return next();
-  }
+  const replyTo = msg.reply_to_message;
+  if (replyTo && followPromptId && replyTo.message_id !== followPromptId) return next();
 
-  const name = rawText.replace(/^@/, '');
-  if (!name || name.length > 60 || /\s{2,}/.test(name)) {
+  const name = cleanName(text);
+  if (!name) {
     await ctx.reply('That does not look like a username. Tap Follow again and send just the username.');
-    followPromptId = null;
     followAwaitingSince = 0;
     return;
   }
 
-  // One row only: this replaces any earlier username
-  db.setFollow({ enabled: true, username: name });
-  followPromptId = null;
-  followAwaitingSince = 0;
-  console.log(`[mode] follow → ON, chasing "${name}" (Ad 2 = their price − ₦0.01 while their ad is online)`);
+  followOn(name);
   await ctx.reply(`Follow is ON. Ad 2 now follows "${name}".`);
   await refreshPanel();
-});
+}
+
+bot.on('text', onChatText);
+bot.on('channel_post', onChatText);
 
 // ── Profit floor warning ──────────────────────────────────
 // Deleted and replaced each cycle. Separate from other messages.
