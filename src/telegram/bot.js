@@ -331,6 +331,9 @@ async function startPollingWithRetry() {
   }
 }
 
+let pollingStarted = false;
+let panelSent = false;
+
 // bot.launch() only resolves when the bot stops, so it must NOT be awaited.
 async function launch() {
   if (!config.telegram.botToken) {
@@ -344,9 +347,21 @@ async function launch() {
   const me = await bot.telegram.getMe();
   console.log(`[telegram] token ok, bot @${me.username}`);
 
-  startPollingWithRetry();
+  // Safe to call again after a failure: polling starts once, the panel is sent once
+  if (!pollingStarted) {
+    pollingStarted = true;
+    startPollingWithRetry();
+  }
 
-  await sendPanel();
+  if (!panelSent) {
+    panelSent = true;
+    try {
+      await sendPanel();
+    } catch (err) {
+      panelSent = false; // try again on the next launch attempt
+      throw err;
+    }
+  }
   console.log('[telegram] launched, panel sent');
 }
 

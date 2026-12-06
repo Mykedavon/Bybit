@@ -293,9 +293,21 @@ async function main() {
   await runCycleSafe();
 
   // 2. Telegram in background with timeout — never blocks trading
-  launchTelegramWithTimeout(15000)
-    .then(() => console.log('[startup] telegram launched'))
-    .catch((err) => console.error('[startup] telegram failed:', err.message));
+  // Keeps trying until Telegram answers (a network blip at startup must not leave the
+  // buttons dead for the whole run)
+  (async () => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await launchTelegramWithTimeout(15000);
+        console.log('[startup] telegram launched');
+        return;
+      } catch (err) {
+        const wait = Math.min(60, 5 * attempt);
+        console.error(`[startup] telegram failed (try ${attempt}): ${err.message} — trying again in ${wait}s`);
+        await new Promise((r) => setTimeout(r, wait * 1000));
+      }
+    }
+  })();
 
   // 3. Start the cycle timer
   cycleTimer = setInterval(runCycleSafe, config.timing.cycleSeconds * 1000);
