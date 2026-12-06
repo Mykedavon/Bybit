@@ -731,6 +731,24 @@ async function evaluateBothAds(sellCycleResult, spendable) {
       }
     }
 
+    // Bybit refuses two of your ads at (nearly) the same price. In follow mode ad 2 keeps
+    // the exact follow price, so ad 1 steps aside: it moves up to ad 2's price + the gap.
+    if (
+      separatedAd2Target && separatedAd2Target.reason === 'follow_target' &&
+      ad1Target && ad1Target.targetPrice !== null && ad1Target.targetPrice !== undefined
+    ) {
+      const sep = separationNgn();
+      const ad2P = separatedAd2Target.targetPrice;
+      if (Math.abs(ad1Target.targetPrice - ad2P) < sep - 1e-9) {
+        const moved = Number((ad2P + sep).toFixed(2));
+        ad1Lines.push(
+          `ad 2 is following a seller at ₦${fmt(ad2P)}, and Bybit needs ₦${fmt(sep)} between your ads → ` +
+            `ad 1 moves from ₦${fmt(ad1Target.targetPrice)} to ₦${fmt(moved)}`
+        );
+        ad1Target = { ...ad1Target, targetPrice: moved, reason: 'ad1_yields_to_follow' };
+      }
+    }
+
     // Ad 3: follow the cheapest seller who shares ad 3's payment methods
     if (ad3State) {
       ad3Target = selectSafeTarget(
