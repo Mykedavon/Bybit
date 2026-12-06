@@ -8,6 +8,7 @@ const { fetchLiveSellAds } = require('../bybit/market');
 const { client } = require('../bybit/client');
 const { scheduleP2P } = require('../bybit/p2pRaw');
 const { spreadNeed, spreadOk, describeNarrow } = require('./limitFilter');
+const db = require('../db');
 const config = require('../config');
 
 // Sell-price Manual mode (Telegram button): the market is not even fetched.
@@ -183,16 +184,17 @@ async function readWideMarket() {
 }
 
 // ── Ad 2 follow mode ──────────────────────────────────────
-// AD2_FOLLOW=true and AD2_FOLLOW_USERNAME=<their nickname>: ad 2 ignores the normal
-// competitor rules and prices itself just under that one seller's ad.
+// The Telegram "Follow" button turns this on and stores one username in SQLite.
+// While it is ON, ad 2 ignores the normal competitor rules and prices itself just
+// under that one seller's ad (while their ad is online).
 // The seller is looked up by nickname (not case sensitive) in the wide market read.
 async function findFollowTarget() {
-  const on = String(process.env.AD2_FOLLOW || '').trim().toLowerCase() === 'true';
-  if (!on) return null;
+  const f = db.getFollow();
+  if (!f.enabled) return null;
 
-  const name = String(process.env.AD2_FOLLOW_USERNAME || '').trim();
+  const name = String(f.username || '').trim();
   if (!name) {
-    return { enabled: true, username: '', found: false, reason: 'AD2_FOLLOW is true but AD2_FOLLOW_USERNAME is empty' };
+    return { enabled: true, username: '', found: false, reason: 'Follow is ON but no username is saved' };
   }
 
   let ads;

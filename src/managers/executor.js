@@ -383,6 +383,15 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
         continue;
       }
 
+      // 912300014 "Error retrieving fiat amount parameter": the ad's max order (₦) is more
+      // than the coins left can fill (small balance). Jump straight to the variant that
+      // lowers the max order to what the balance can fill.
+      if (msg.includes('912300014') && v < LAST_VARIANT) {
+        console.log(`[${tag}] how: max order is above what ${fmt2(quantity)} USDC can fill — retrying with a lower max order`);
+        v = LAST_VARIANT;
+        continue;
+      }
+
       // Parameter error: try the next variant
       if (msg.includes('10001')) {
         v += 1;

@@ -14,6 +14,7 @@ const buyerMessaging = require('./managers/buyerMessaging');
 
 const { startAutoBuyScheduler } = require('./managers/autoBuyManager');
 const { startBuyOrderMessaging } = require('./managers/buyOrderMessaging');
+const postPaymentSilence = require('./managers/postPaymentSilence');
 
 // ── Health server (lets Render see an open port) ──────────
 function startHealthServer() {
@@ -308,6 +309,9 @@ async function main() {
   // 4b. Auto-buy and buy-order messaging
   startAutoBuyScheduler();
   startBuyOrderMessaging();
+
+  // 4c. Post-payment silence: 3 chat messages if a paid order is not released in time
+  postPaymentSilence.start();
 
   // 5. Daily report check every 30s
   setInterval(maybeSendDailyReport, 30 * 1000);
