@@ -83,6 +83,9 @@ const workingVariant = new Map(); // adId -> variant that last succeeded
 const cooldown = new Map();       // adId -> { until, kind: 'limit' | 'inactive' | 'error' }
 const originalMax = new Map();    // adId -> max order amount first seen
 const paymentCache = new Map();   // adId -> { ids, at }
+// adId -> { total, qty, at }: the amount for sale (₦) at which Bybit refused an edit (912300014)
+const tooSmall = new Map();
+const TOO_SMALL_RETRY_MS = 30 * 60 * 1000;
 
 function runP2P(fn) {
   return typeof scheduleP2P === 'function' ? scheduleP2P(fn) : fn();
@@ -279,6 +282,28 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
     };
   }
 
+  // Bybit already refused an edit of this ad at about this size: don't ask again
+  // until the amount for sale has clearly grown (or 30 minutes have passed).
+  const wantTotal = Number(price) * Number(quantity);
+  const refused = tooSmall.get(adId);
+  if (refused) {
+    const grown = wantTotal >= Math.max(refused.total * 1.25, refused.total + 1000);
+    const expired = Date.now() - refused.at > TOO_SMALL_RETRY_MS;
+    if (grown || expired) {
+      tooSmall.delete(adId);
+    } else {
+      if (Date.now() - (refused.lastLog || 0) > 10 * 60 * 1000) {
+        refused.lastLog = Date.now();
+        console.log(
+          `[${tag}] how: skipped — Bybit refused an edit when only ₦${Math.round(refused.total).toLocaleString('en-US')} ` +
+            `(${fmt2(refused.qty)} USDC) was for sale; not trying again until the balance grows ` +
+            `(now ₦${Math.round(wantTotal).toLocaleString('en-US')})`
+        );
+      }
+      return { ok: true, adId, action: 'skipped', reason: 'bybit_would_reject_small_balance' };
+    }
+  }
+
   // The ad's own payment methods (never guessed)
   let paymentIds;
   try {
@@ -327,6 +352,7 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
     try {
       await sendUpdate(adId, params);
       workingVariant.set(adId, v);
+      tooSmall.delete(adId);
       sent = params;
       break;
     } catch (err) {
@@ -415,6 +441,18 @@ async function applyEdit(adState, newPrice, newQuantity, priceChanged, quantityC
           : `[${tag}] how: FAILED — the ad cannot be edited in its current status (912300121). Retrying in 60s`
       );
       return { ok: true, adId, action: 'skipped', reason: 'ad_inactive_cooldown' };
+    }
+
+    // Bybit refused even with the lower max order: the amount for sale is too small for
+    // this ad. Remember it and stop trying (this is not a bot failure).
+    if (msg.includes('912300014')) {
+      tooSmall.set(adId, { total: Number(price) * Number(quantity), qty: Number(quantity), at: Date.now(), lastLog: Date.now() });
+      console.log(
+        `[${tag}] how: SKIPPED — Bybit refuses to edit this ad with only ${fmt2(quantity)} USDC ` +
+          `(≈ ₦${Math.round(Number(price) * Number(quantity)).toLocaleString('en-US')}) for sale. ` +
+          `I will not retry until the balance grows or in 30 minutes`
+      );
+      return { ok: true, adId, action: 'skipped', reason: 'bybit_would_reject_small_balance' };
     }
 
     if (msg.includes('90043')) {
