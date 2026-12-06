@@ -4,6 +4,7 @@
 
 const { Telegraf, Markup } = require('telegraf');
 const config = require('../config');
+const db = require('../db');
 
 const bot = new Telegraf(config.telegram.botToken || 'MISSING_TOKEN');
 
@@ -56,6 +57,17 @@ async function send(chatId, text, options = {}, deleteAfterMs = 0) {
   }
 }
 
+// ── Follow state (kept in SQLite, so it survives a restart) ──
+// Follow ON  = Ad 2 prices itself ₦0.01 under the ad of ONE named seller.
+// Follow OFF = Ad 2 uses the normal rules (the username stays saved).
+let followPromptId = null; // the "send me a username" message we are waiting on
+let followAwaitingSince = 0;
+
+function followLabel() {
+  const f = db.getFollow();
+  return f.enabled && f.username ? `Follow: ON 🎯 ${f.username}` : 'Follow: OFF';
+}
+
 // ── Mode button panel ─────────────────────────────────────
 function buildPanel() {
   const sellLabel =
@@ -64,6 +76,7 @@ function buildPanel() {
   return Markup.inlineKeyboard([
     [Markup.button.callback(sellLabel, 'toggle_mode')],
     [Markup.button.callback(buyLabel, 'toggle_buy_mode')],
+    [Markup.button.callback(followLabel(), 'toggle_follow')],
   ]);
 }
 
@@ -72,7 +85,8 @@ async function sendPanel() {
   const text =
     'Control panel.\n' +
     'Sell price: Manual = you set the price, the bot still updates quantity and messages buyers.\n' +
-    'Buy ad: Manual = the bot does not edit the buy ad at all.';
+    'Buy ad: Manual = the bot does not edit the buy ad at all.\n' +
+    'Follow: ON = Ad 2 prices ₦0.01 under the one seller you name (tap, then type their username).';
   const msg = await bot.telegram.sendMessage(chatId, text, buildPanel());
   panelMessageId = msg.message_id;
   try { await bot.telegram.pinChatMessage(chatId, msg.message_id); } catch (_) {}
@@ -113,6 +127,79 @@ bot.action('toggle_buy_mode', async (ctx) => {
       (buyMode === 'manual' ? ' (nothing on the buy ad will be edited)' : ' (bot manages the buy ad again)')
   );
   await ctx.answerCbQuery(buyMode === 'auto' ? 'Buy ad: Auto' : 'Buy ad: Manual');
+  await refreshPanel();
+});
+
+// ── Follow button ─────────────────────────────────────────
+// Only the configured chat may use it.
+const fromMyChat = (ctx) => String(ctx.chat && ctx.chat.id) === String(config.telegram.chatId);
+
+bot.action('toggle_follow', async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+
+  const f = db.getFollow();
+
+  // ON -> OFF: stop following, keep the saved username
+  if (f.enabled) {
+    db.setFollow({ enabled: false });
+    followPromptId = null;
+    followAwaitingSince = 0;
+    console.log(`[mode] follow → OFF (Ad 2 is back on the normal rules; "${f.username}" stays saved)`);
+    await ctx.answerCbQuery('Follow: OFF');
+    await refreshPanel();
+    return;
+  }
+
+  // OFF -> ON: ask for the username (a new one replaces the old one)
+  await ctx.answerCbQuery('Send the username');
+  try {
+    const prompt = await ctx.reply(
+      'Who should Ad 2 follow? Send their Bybit username in your next message (within 2 minutes).\n' +
+        'While their ad is online, Ad 2 = their price − ₦0.01 (never below your profit floor).',
+      Markup.forceReply().placeholder('Bybit username')
+    );
+    followPromptId = prompt.message_id;
+    followAwaitingSince = Date.now();
+  } catch (err) {
+    console.error('[telegram] follow prompt failed:', err.message);
+  }
+});
+
+// Accept either a direct reply to the follow prompt OR the next text message within 2 minutes
+bot.on('text', async (ctx, next) => {
+  const isWaiting = Boolean(followPromptId) && Date.now() - followAwaitingSince <= 120000;
+  if (!fromMyChat(ctx) || !isWaiting) {
+    if (followPromptId && Date.now() - followAwaitingSince > 120000) {
+      followPromptId = null;
+      followAwaitingSince = 0;
+    }
+    return next();
+  }
+
+  const rawText = String(ctx.message.text || '').trim();
+  if (rawText.startsWith('/')) {
+    return next();
+  }
+
+  const replyTo = ctx.message.reply_to_message;
+  if (replyTo && replyTo.message_id !== followPromptId) {
+    return next();
+  }
+
+  const name = rawText.replace(/^@/, '');
+  if (!name || name.length > 60 || /\s{2,}/.test(name)) {
+    await ctx.reply('That does not look like a username. Tap Follow again and send just the username.');
+    followPromptId = null;
+    followAwaitingSince = 0;
+    return;
+  }
+
+  // One row only: this replaces any earlier username
+  db.setFollow({ enabled: true, username: name });
+  followPromptId = null;
+  followAwaitingSince = 0;
+  console.log(`[mode] follow → ON, chasing "${name}" (Ad 2 = their price − ₦0.01 while their ad is online)`);
+  await ctx.reply(`Follow is ON. Ad 2 now follows "${name}".`);
   await refreshPanel();
 });
 
@@ -188,6 +275,20 @@ async function sendMonthlyReport(stats) {
 }
 
 // ── Launch ────────────────────────────────────────────────
+async function startPollingWithRetry() {
+  try {
+    await bot.launch({ dropPendingUpdates: true });
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    console.error('[telegram] polling stopped:', msg);
+    if (msg.includes('409') || msg.toLowerCase().includes('conflict')) {
+      setTimeout(() => {
+        startPollingWithRetry();
+      }, 5000);
+    }
+  }
+}
+
 // bot.launch() only resolves when the bot stops, so it must NOT be awaited.
 async function launch() {
   if (!config.telegram.botToken) {
@@ -201,9 +302,7 @@ async function launch() {
   const me = await bot.telegram.getMe();
   console.log(`[telegram] token ok, bot @${me.username}`);
 
-  bot.launch({ dropPendingUpdates: true }).catch((err) => {
-    console.error('[telegram] polling stopped:', err.message);
-  });
+  startPollingWithRetry();
 
   await sendPanel();
   console.log('[telegram] launched, panel sent');
