@@ -7,24 +7,35 @@ const config = require('../config');
 
 // ── Fetch completed buy orders for a coin ─────────────────
 async function fetchCompletedBuys(limit = config.profit.weightedAvgBuyCount) {
-  const response = await client.getMyOrders({
-    side: '0',       // 0 = buy
-    status: '50',    // 50 = finished
-    page: '1',
-    size: String(Math.max(limit, 20)),
-  });
+  // The list mixes every coin, newest first. Look through up to 5 pages so the other
+  // coin's buys do not hide this coin's history.
+  const coin = config.market.coin;
+  const items = [];
+  for (let page = 1; page <= 5; page++) {
+    const response = await client.getMyOrders({
+      side: '0',       // 0 = buy
+      status: '50',    // 50 = finished
+      page: String(page),
+      size: '30',
+    });
+    const code = response && (response.ret_code ?? response.retCode);
+    if (code !== undefined && code !== 0 && page === 1) {
+      throw new Error(`getMyOrders failed: ${code} ${response.ret_msg ?? response.retMsg ?? ''}`);
+    }
+    const batch = (response.result || response).items || [];
+    items.push(...batch);
+    const have = items.filter((o) => o.tokenId === coin).length;
+    if (batch.length < 30 || have >= limit) break;
+  }
 
-  const result = response.result || response;
-  const items = result.items || [];
-
-  // Filter to USDC only, sort by newest first
-  const usdcBuys = items
-    .filter((o) => o.tokenId === config.market.coin)
+  // Filter to this coin only, sort by newest first
+  const coinBuys = items
+    .filter((o) => o.tokenId === coin)
     .sort((a, b) => Number(b.createDate) - Number(a.createDate));
 
-  const latest = usdcBuys.slice(0, limit);
+  const latest = coinBuys.slice(0, limit);
 
-  console.log(`[orders] fetched ${latest.length} recent USDC buys`);
+  console.log(`[orders] fetched ${latest.length} recent ${coin} buys`);
 
   return latest;
 }

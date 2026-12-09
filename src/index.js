@@ -296,6 +296,8 @@ async function main() {
   const healthServer = startHealthServer();
   startKeepAwake();
 
+  coinManager.setBusyCheck(() => cycleRunning || require('./managers/autoBuyManager').isRunning());
+
   // 0b. Which coin is really live? (the DB does not survive a deploy, Bybit does)
   try {
     await coinManager.inferActiveCoin();

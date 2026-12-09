@@ -27,6 +27,9 @@ const FAIL_ALERT_AFTER = 10;
 let switching = false;
 let canaryDone = false;
 let removeLooksPermanent = false;
+let busyCheck = () => false; // set by index.js: is a sell/buy cycle running right now?
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function setBusyCheck(fn) { busyCheck = fn; }
 let pending = new Map(); // adId -> { coin, label }  ads that still have to go offline
 let failedCycles = 0;
 
@@ -198,6 +201,9 @@ async function switchTo(target) {
 
   switching = true;
   try {
+    // New cycles refuse to start now; let the ones already running finish first, so they
+    // can never relist an ad of the old coin right after it was taken offline
+    for (let i = 0; i < 120 && busyCheck(); i++) await sleep(500);
     console.log(`[coin] switching ${from} → ${target}`);
     const old = coins.other(target);
     const res = await takeCoinOffline(old);
@@ -261,4 +267,4 @@ async function retryPending() {
   }
 }
 
-module.exports = { inferActiveCoin, switchTo, retryPending, isSwitching, pendingCount };
+module.exports = { inferActiveCoin, switchTo, retryPending, isSwitching, pendingCount, setBusyCheck };

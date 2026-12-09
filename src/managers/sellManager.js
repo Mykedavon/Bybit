@@ -252,7 +252,14 @@ async function getAd3PaymentTypes() {
       .filter(Boolean);
   }
   ids = [...new Set(ids)];
-  if (ids.length === 0) throw new Error('ad 3 has no payment method type IDs');
+  if (ids.length === 0) {
+    const brief = (v) => { try { return JSON.stringify(v).slice(0, 300); } catch (_) { return String(v); } };
+    console.log(
+      `[ad3] ${config.market.coin} ad 3 (${ad3Id()}) shows no payment method type IDs | status ${info.status} | ` +
+        `payments=${brief(info.payments)} | paymentTerms=${brief(info.paymentTerms)} | keys: ${Object.keys(info).join(',')}`
+    );
+    throw new Error('ad 3 has no payment method type IDs');
+  }
 
   ad3Ids_log(ids, info);
   ad3Pay = { coin: config.market.coin, ids, at: Date.now() };

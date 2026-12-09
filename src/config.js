@@ -93,7 +93,11 @@ module.exports = {
     weightedAvgBuyCount: num('WEIGHTED_AVG_BUY_COUNT', 12),
     get minProfitPerUsdc() { return coins.minProfit(); }, // per active coin
     // Used only when no buy history exists. 0 = disabled (edits stay blocked).
-    manualFloor: num('MANUAL_PROFIT_FLOOR', 0),
+    get manualFloor() {
+      // USDC: MANUAL_PROFIT_FLOOR, USDT: USDT_MANUAL_PROFIT_FLOOR
+      const n = Number(coins.env('MANUAL_PROFIT_FLOOR'));
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    },
   },
 
   safety: {

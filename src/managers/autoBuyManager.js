@@ -307,16 +307,21 @@ const envNumber = (name, fallback) => {
 
 // Bybit refuses two of your ads at (nearly) the same price (90043). The gap starts at
 // BUY_AD_SEPARATION_NGN (default 0.25) and widens one step each time Bybit complains.
-const SEP_STEPS = [0.25, 0.5, 1, 1.5, 2, 3];
+const SEP_STEPS = [0.25, 0.5, 1, 1.5, 2, 3, 4, 5, 7.5, 10, 15];
 let sepStep = (() => {
   const want = envNumber('BUY_AD_SEPARATION_NGN', 0.25);
   const i = SEP_STEPS.findIndex((v) => v >= want);
   return i === -1 ? SEP_STEPS.length - 1 : i;
 })();
 const buySep = () => SEP_STEPS[sepStep];
-function widenBuySep() {
+let widenedThisCycle = false;
+function widenBuySep(tag, price, message) {
+  console.log(`[autoBuy] ${tag}: Bybit refused ₦${price} (${message})`);
+  // Widen at most once per cycle, so one refusal cannot push the gap up several steps
+  if (widenedThisCycle) return;
+  widenedThisCycle = true;
   if (sepStep < SEP_STEPS.length - 1) sepStep += 1;
-  console.log(`[autoBuy] Bybit rejected the gap between two buy ads — they will now sit ₦${buySep()} apart`);
+  console.log(`[autoBuy] buy ads will now sit at least ₦${buySep()} apart (it widens only when Bybit refuses a price)`);
 }
 
 // If `price` is within `sep` of any anchor, move it just below that anchor (cheaper)
@@ -504,6 +509,7 @@ async function runAutoBuyCycle() {
   const coin = config.market.coin;
 
   running = true;
+  widenedThisCycle = false;
   let step = 'init';
   try {
     step = 'getBalances';
@@ -712,7 +718,7 @@ async function runAutoBuyCycle() {
         results.push(await applyBuyAd(st, dec, ctx));
       } catch (err) {
         if (String(err.message).includes('90043')) {
-          widenBuySep();
+          widenBuySep(st.tag, dec.targetPrice, err.message);
           results.push({ ok: true, action: 'skipped', reason: 'collision' });
         } else {
           console.error(`[autoBuy] ${st.tag} error at step=${step}:`, err.message);
@@ -754,7 +760,10 @@ function stopAutoBuyScheduler() {
   }
 }
 
+const isRunning = () => running;
+
 module.exports = {
+  isRunning,
   isGenuineBuyer,
   excludeOwnAds,
   matchesBuyMarketFilters,
