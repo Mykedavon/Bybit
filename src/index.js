@@ -15,6 +15,8 @@ const buyerMessaging = require('./managers/buyerMessaging');
 const { startAutoBuyScheduler } = require('./managers/autoBuyManager');
 const { startBuyOrderMessaging } = require('./managers/buyOrderMessaging');
 const postPaymentSilence = require('./managers/postPaymentSilence');
+const coinManager = require('./managers/coinManager');
+const coins = require('./coins');
 
 // ── Health server (lets Render see an open port) ──────────
 function startHealthServer() {
@@ -69,6 +71,11 @@ let lastCycleLine = null;
 async function runCycle() {
   let spendable;
   let sellCycleResult;
+
+  // A coin switch is running: wait for the next cycle
+  if (coinManager.isSwitching()) return;
+  // Finish taking the other coin's ads offline if an earlier try failed
+  await coinManager.retryPending().catch((e) => console.log('[coin] retry error:', e.message));
 
   try {
     spendable = await inventory.getSpendableUsdc();
@@ -288,6 +295,14 @@ async function main() {
   // 0. Open the port first so Render marks the deploy healthy quickly
   const healthServer = startHealthServer();
   startKeepAwake();
+
+  // 0b. Which coin is really live? (the DB does not survive a deploy, Bybit does)
+  try {
+    await coinManager.inferActiveCoin();
+  } catch (err) {
+    console.log(`[coin] could not check the live ads (${err.message}) — using ${coins.active()}`);
+  }
+  console.log(`[startup] COIN: ${coins.active()}`);
 
   // 1. Run first cycle FIRST — before Telegram
   await runCycleSafe();

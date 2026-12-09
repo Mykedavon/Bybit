@@ -16,7 +16,7 @@ const path = require('path');
 let db = null;
 let opened = false;
 const mem = {
-  follow: { enabled: false, username: '' },
+  follow: { USDC: { enabled: false, username: '' }, USDT: { enabled: false, username: '' } },
   flags: new Map(), // `${orderId}:${kind}` -> timestamp
 };
 
@@ -33,6 +33,12 @@ function open() {
     db.exec(`
       CREATE TABLE IF NOT EXISTS follow (
         id         INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled    INTEGER NOT NULL DEFAULT 0,
+        username   TEXT    NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS follow_coin (
+        coin       TEXT    PRIMARY KEY,
         enabled    INTEGER NOT NULL DEFAULT 0,
         username   TEXT    NOT NULL DEFAULT '',
         updated_at INTEGER NOT NULL DEFAULT 0
@@ -63,30 +69,32 @@ function open() {
   return db;
 }
 
-// ── Follow (one username, one switch) ─────────────────────
-function getFollow() {
-  if (!open()) return { ...mem.follow };
-  const row = db.prepare('SELECT enabled, username FROM follow WHERE id = 1').get();
+// ── Follow (one username, one switch, PER COIN) ───────────
+const activeCoin = () => require('./coins').active();
+
+function getFollow(coin = activeCoin()) {
+  if (!open()) return { ...(mem.follow[coin] || { enabled: false, username: '' }) };
+  const row = db.prepare('SELECT enabled, username FROM follow_coin WHERE coin = ?').get(coin);
   if (!row) return { enabled: false, username: '' };
   return { enabled: Boolean(row.enabled), username: String(row.username || '') };
 }
 
-// setFollow({ enabled, username }): either field may be left out to keep its old value.
-// One row only, so a new username always overwrites the old one (no history, no duplicates).
-function setFollow({ enabled, username }) {
-  const cur = getFollow();
+// setFollow({ enabled, username }, coin): either field may be left out to keep its old value.
+// One row per coin, so a new username always overwrites the old one.
+function setFollow({ enabled, username }, coin = activeCoin()) {
+  const cur = getFollow(coin);
   const next = {
     enabled: enabled === undefined ? cur.enabled : Boolean(enabled),
     username: username === undefined ? cur.username : String(username).trim(),
   };
   if (!open()) {
-    mem.follow = next;
+    mem.follow[coin] = next;
     return { ...next };
   }
   db.prepare(
-    `INSERT INTO follow (id, enabled, username, updated_at) VALUES (1, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, username = excluded.username, updated_at = excluded.updated_at`
-  ).run(next.enabled ? 1 : 0, next.username, Date.now());
+    `INSERT INTO follow_coin (coin, enabled, username, updated_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(coin) DO UPDATE SET enabled = excluded.enabled, username = excluded.username, updated_at = excluded.updated_at`
+  ).run(coin, next.enabled ? 1 : 0, next.username, Date.now());
   return { ...next };
 }
 

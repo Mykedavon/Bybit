@@ -2,6 +2,7 @@
 // Loads .env and validates required values.
 
 require('dotenv').config();
+const coins = require('./coins');
 
 const REQUIRED = [
   'BYBIT_API_KEY',
@@ -38,14 +39,19 @@ module.exports = {
     apiSecret: process.env.BYBIT_API_SECRET,
   },
 
+  // These follow the ACTIVE coin (USDC or USDT, see coins.js): when the coin is switched,
+  // every part of the bot automatically uses the other coin's ads.
   ads: {
-    sellAd1Id: process.env.SELL_AD_1_ID,
-    sellAd2Id: process.env.SELL_AD_2_ID,
-    buyAd1Id: str('BUY_AD_1_ID', ''),
+    get sellAd1Id() { return coins.ids().sellAd1; },
+    get sellAd2Id() { return coins.ids().sellAd2; },
+    get sellAd3Id() { return coins.ids().sellAd3; },
+    get buyAd1Id() { return coins.ids().buyAd1; },
+    get buyAd2Id() { return coins.ids().buyAd2; },
+    get buyAd3Id() { return coins.ids().buyAd3; },
   },
 
   market: {
-    coin: str('COIN', 'USDC'),
+    get coin() { return coins.active(); },
     fiat: str('FIAT', 'NGN'),
     fetchCount: num('MARKET_FETCH_COUNT', 10),
   },
@@ -85,7 +91,7 @@ module.exports = {
 
   profit: {
     weightedAvgBuyCount: num('WEIGHTED_AVG_BUY_COUNT', 12),
-    minProfitPerUsdc: num('MIN_PROFIT_PER_USDC', 10),
+    get minProfitPerUsdc() { return coins.minProfit(); }, // per active coin
     // Used only when no buy history exists. 0 = disabled (edits stay blocked).
     manualFloor: num('MANUAL_PROFIT_FLOOR', 0),
   },

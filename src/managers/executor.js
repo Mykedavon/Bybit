@@ -25,7 +25,7 @@ const fmt2 = (n) => (Number.isFinite(Number(n)) ? Number(n).toFixed(2) : 'n/a');
 const adTag = (adId) =>
   String(adId) === String(config.ads.sellAd1Id) ? 'ad1'
     : String(adId) === String(config.ads.sellAd2Id) ? 'ad2'
-    : String(adId) === String(process.env.SELL_AD_3_ID || '').trim() ? 'ad3'
+    : String(adId) === String(config.ads.sellAd3Id || '').trim() ? 'ad3'
     : `ad ${adId}`;
 // Plain-words reason for the "how" line
 function plainError(msg) {

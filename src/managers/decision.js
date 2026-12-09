@@ -11,6 +11,7 @@ const { client } = require('../bybit/client');
 const { scheduleP2P } = require('../bybit/p2pRaw');
 const { fetchCompletedBuys, weightedAvgBuyPrice } = require('../bybit/orders');
 const config = require('../config');
+const coins = require('../coins');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -90,7 +91,7 @@ async function getAdState(adId) {
 // Ad 1 margin = ad 2 margin reduced by AD1_MARGIN_DISCOUNT_PCT (default 10,
 // so 10 -> 9). Set the discount to 0 to give both ads the same margin.
 function getMargins() {
-  const ad2 = Number(process.env.AD2_MARGIN_NGN);
+  const ad2 = Number(coins.env('AD2_MARGIN_NGN')); // USDT: USDT_AD2_MARGIN_NGN
   const disc = Number(process.env.AD1_MARGIN_DISCOUNT_PCT);
   const base = Number(config.profit.minProfitPerUsdc);
   const fallback = Number.isFinite(base) && base > 0 ? base : 10;
@@ -104,14 +105,13 @@ function getMargins() {
 const FLOOR_TTL_MS = 5 * 60 * 1000;
 const FLOOR_STALE_MAX_MS = 30 * 60 * 1000;
 
-let floorCache = {
-  at: 0,
-  weightedAvg: null,
-  ad1Floor: null,
-  ad2Floor: null,
-};
+// One cache per coin, so USDC buys never set the USDT floor (and the other way round)
+const floorCaches = {};
+const emptyFloor = () => ({ at: 0, weightedAvg: null, ad1Floor: null, ad2Floor: null });
 
 async function getProfitFloor() {
+  const coin = config.market.coin;
+  let floorCache = floorCaches[coin] || (floorCaches[coin] = emptyFloor());
   const age = Date.now() - floorCache.at;
 
   if (floorCache.at && age < FLOOR_TTL_MS) {
@@ -126,7 +126,7 @@ async function getProfitFloor() {
     const ad1Floor = weightedAvg === null ? null : Number((weightedAvg + ad1Margin).toFixed(2));
     const ad2Floor = weightedAvg === null ? null : Number((weightedAvg + ad2Margin).toFixed(2));
 
-    floorCache = {
+    floorCache = floorCaches[coin] = {
       at: Date.now(),
       weightedAvg,
       ad1Floor,
@@ -474,6 +474,10 @@ function decideForAd(adState, target, spendable, floor, priceManual = false) {
   // it has to be relisted (ACTIVE).
   const relistOn = String(process.env.AUTO_RELIST_SELL_ADS || 'true').toLowerCase() !== 'false';
   const offline = Number.isFinite(adState.status) && adState.status !== 10;
+  // Sell price Manual: offline ads are NOT relisted and NOT repriced (you decide when they go back up)
+  if (offline && priceManual) {
+    return { ...result, action: 'SKIP', reason: 'offline_manual', offlineStatus: adState.status };
+  }
   if (offline && relistOn && spendable > 0) {
     return {
       ...result,
@@ -565,6 +569,9 @@ function describeDecision(d, ctx = {}) {
       : `HOLD ₦${fmt(d.currentPrice)}${profitText(d.currentPrice)} | qty ${fmt(d.currentQuantity)} USDC`;
   }
 
+  if (d.reason === 'offline_manual') {
+    return `OFFLINE (status ${d.offlineStatus}): sell price is MANUAL, so the bot does not relist or reprice it — relist it yourself`;
+  }
   if (d.reason === 'offline_relist_off') {
     return `OFFLINE (status ${d.offlineStatus}): auto relist is off (AUTO_RELIST_SELL_ADS=false) — relist it yourself`;
   }
@@ -647,13 +654,13 @@ async function evaluateBothAds(sellCycleResult, spendable) {
   const ad2State = await getAdState(config.ads.sellAd2Id);
 
   // Ad 3 (optional): bank-transfer ad that competes only with sellers sharing its payment methods
-  const ad3Id = String(process.env.SELL_AD_3_ID || '').trim();
+  const ad3Id = String(config.ads.sellAd3Id || '').trim();
   let ad3State = null;
   if (ad3Id) {
     await sleep(400);
     ad3State = await getAdState(ad3Id);
   }
-  const ad3ExtraFloor = envNum('AD3_EXTRA_FLOOR_NGN', 10);
+  const ad3ExtraFloor = coins.ad3Extra(); // USDC: AD3_EXTRA_FLOOR_NGN, USDT: USDT_AD3_EXTRA_FLOOR_NGN
   const ad3Margin = Number((margins.ad2Margin + ad3ExtraFloor).toFixed(2));
   const ad3Floor = ad2Floor === null ? null : Number((ad2Floor + ad3ExtraFloor).toFixed(2));
 

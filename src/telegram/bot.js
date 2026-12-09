@@ -5,6 +5,7 @@
 const { Telegraf, Markup } = require('telegraf');
 const config = require('../config');
 const db = require('../db');
+const coins = require('../coins');
 
 const bot = new Telegraf(config.telegram.botToken || 'MISSING_TOKEN');
 
@@ -69,13 +70,28 @@ function followLabel() {
 }
 
 // ── Mode button panel ─────────────────────────────────────
+// Row 1: coin (tap = switch, with a Yes/No check)   Row 2: Sell mode | Buy mode   Row 3: Follow (per coin)
+let coinConfirming = false;
+
 function buildPanel() {
-  const sellLabel =
-    sellMode === 'auto' ? 'Sell price: Auto ✅' : 'Sell price: Manual ⏸️ (qty still updates)';
-  const buyLabel = buyMode === 'auto' ? 'Buy ad: Auto ✅' : 'Buy ad: Manual ⏸️ (untouched)';
+  if (coinConfirming) {
+    const to = coins.other();
+    return Markup.inlineKeyboard([
+      [Markup.button.callback(`Switch to ${to}? ${coins.active()} ads go offline`, 'noop')],
+      [
+        Markup.button.callback(`✅ Yes, ${to}`, 'coin_yes'),
+        Markup.button.callback('❌ No', 'coin_no'),
+      ],
+    ]);
+  }
+  const sellLabel = sellMode === 'auto' ? 'Sell: Auto ✅' : 'Sell: Manual ⏸️';
+  const buyLabel = buyMode === 'auto' ? 'Buy: Auto ✅' : 'Buy: Manual ⏸️';
   return Markup.inlineKeyboard([
-    [Markup.button.callback(sellLabel, 'toggle_mode')],
-    [Markup.button.callback(buyLabel, 'toggle_buy_mode')],
+    [Markup.button.callback(`Coin: ${coins.active()} 🔁`, 'toggle_coin')],
+    [
+      Markup.button.callback(sellLabel, 'toggle_mode'),
+      Markup.button.callback(buyLabel, 'toggle_buy_mode'),
+    ],
     [Markup.button.callback(followLabel(), 'toggle_follow')],
   ]);
 }
@@ -83,9 +99,10 @@ function buildPanel() {
 async function sendPanel() {
   const chatId = config.telegram.chatId;
   const text =
-    'Control panel.\n' +
-    'Sell price: Manual = you set the price, the bot still updates quantity and messages buyers.\n' +
-    'Buy ad: Manual = the bot does not edit the buy ad at all.\n' +
+    `Control panel — trading ${coins.active()}.\n` +
+    'Coin: tap to switch between USDC and USDT (the other coin\'s ads are taken offline).\n' +
+    'Sell: Manual = the bot does not reprice or relist your sell ads; quantity and buyer messages keep running.\n' +
+    'Buy: Manual = the bot does not edit the buy ads at all.\n' +
     'Follow: ON = Ad 2 prices ₦0.01 under the one seller you name (tap, then type their username, or send /follow username).';
   const msg = await bot.telegram.sendMessage(chatId, text, buildPanel());
   panelMessageId = msg.message_id;
@@ -128,6 +145,39 @@ bot.action('toggle_buy_mode', async (ctx) => {
   );
   await ctx.answerCbQuery(buyMode === 'auto' ? 'Buy ad: Auto' : 'Buy ad: Manual');
   await refreshPanel();
+});
+
+// ── Coin button ───────────────────────────────────────────
+bot.action('noop', (ctx) => ctx.answerCbQuery());
+
+bot.action('toggle_coin', async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  coinConfirming = true;
+  await ctx.answerCbQuery(`Switch to ${coins.other()}?`);
+  await refreshPanel();
+});
+
+bot.action('coin_no', async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  coinConfirming = false;
+  await ctx.answerCbQuery('Cancelled');
+  await refreshPanel();
+});
+
+bot.action('coin_yes', async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  const to = coins.other();
+  coinConfirming = false;
+  await ctx.answerCbQuery(`Switching to ${to}…`);
+  let result;
+  try {
+    result = await require('../managers/coinManager').switchTo(to);
+  } catch (err) {
+    result = { ok: false, message: err.message };
+  }
+  console.log(`[mode] coin → ${result.ok ? to : 'unchanged'}: ${result.message}`);
+  await refreshPanel();
+  await send(config.telegram.chatId, `${result.ok ? '🔁' : '⚠️'} ${result.message}`, {}, 60 * 60 * 1000);
 });
 
 // ── Follow button ─────────────────────────────────────────

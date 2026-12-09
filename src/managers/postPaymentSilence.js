@@ -116,7 +116,7 @@ async function poll() {
       throw new Error(`${raw.ret_msg ?? raw.retMsg ?? 'error'} (ErrCode: ${code})`);
     }
 
-    const orders = ((raw.result || raw).items || []).filter((o) => o.tokenId === config.market.coin);
+    const orders = ((raw.result || raw).items || []).filter((o) => require('../coins').supported().includes(o.tokenId));
     const now = Date.now();
     const present = new Set();
 

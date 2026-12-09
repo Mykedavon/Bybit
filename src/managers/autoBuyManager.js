@@ -23,6 +23,7 @@ const { scheduleP2P } = require('../bybit/p2pRaw');
 const { getUsdcBalances, getPendingBuyIncomingUsdc } = require('./inventory');
 const { spreadNeed, spreadOk, describeNarrow } = require('./limitFilter');
 const config = require('../config');
+const coins = require('../coins');
 
 // Telegram "Buy ad: Manual" switch
 function buyIsManual() {
@@ -83,20 +84,16 @@ function isGenuineBuyer(ad) {
 }
 
 function excludeOwnAds(ads) {
-  const myIds = [
-    cleanAdId(config.ads.sellAd1Id),
-    cleanAdId(config.ads.sellAd2Id),
-    cleanAdId(config.ads.buyAd1Id),
-  ].filter(Boolean);
+  // Every ad of both coins is yours, never a competitor
+  const myIds = coins.allOwnIds().map(cleanAdId).filter(Boolean);
 
   return ads.filter((ad) => !myIds.includes(String(ad.id)));
 }
 
-function matchesBuyMarketFilters(ad) {
+function matchesBuyMarketFilters(ad, targetFiat = config.autoBuy.filterFiatNgn) {
   const qty = Number(ad.lastQuantity ?? ad.quantity) || 0;
   if (qty < config.autoBuy.minCompetitorQtyUsdc) return false;
 
-  const targetFiat = config.autoBuy.filterFiatNgn;
   const minFiat = Number(ad.minAmount);
   const maxFiat = Number(ad.maxAmount);
 
@@ -284,27 +281,233 @@ async function updateBuyAd(adId, info, price, quantity, paymentIds, actionType =
   return { ok: true, action: 'updated', price, quantity: cleanQty };
 }
 
+// ── Which buy ads exist, and what each one is for ─────────
+// USDC: one ad (BUY_AD_1_ID) = the main ad.
+// USDT: buy ad 2 = main (competitors whose limits include ₦50,000, its rules never change),
+//       buy ad 3 = same payment methods as ad 3 itself, steps back (cheaper) if it would
+//                  collide with ad 2,
+//       buy ad 1 = low and cheap (competitors whose limits include ₦10,000): just inside the
+//                  top 5, and always at least BUY_AD1_MIN_GAP_NGN (default 3) below ad 2.
+function buyAdPlan() {
+  const a1 = cleanAdId(config.ads.buyAd1Id);
+  const a2 = cleanAdId(config.ads.buyAd2Id);
+  const a3 = cleanAdId(config.ads.buyAd3Id);
+  if (!a2) return a1 ? [{ key: 'main', tag: 'buy ad', adId: a1 }] : [];
+  const plan = [{ key: 'main', tag: 'buy ad 2', adId: a2 }];
+  if (a3) plan.push({ key: 'payments', tag: 'buy ad 3', adId: a3 });
+  if (a1) plan.push({ key: 'low', tag: 'buy ad 1', adId: a1 });
+  return plan;
+}
+
+const envNumber = (name, fallback) => {
+  const raw = process.env[name];
+  const n = Number(raw);
+  return raw !== undefined && raw !== '' && Number.isFinite(n) && n >= 0 ? n : fallback;
+};
+
+// Bybit refuses two of your ads at (nearly) the same price (90043). The gap starts at
+// BUY_AD_SEPARATION_NGN (default 0.25) and widens one step each time Bybit complains.
+const SEP_STEPS = [0.25, 0.5, 1, 1.5, 2, 3];
+let sepStep = (() => {
+  const want = envNumber('BUY_AD_SEPARATION_NGN', 0.25);
+  const i = SEP_STEPS.findIndex((v) => v >= want);
+  return i === -1 ? SEP_STEPS.length - 1 : i;
+})();
+const buySep = () => SEP_STEPS[sepStep];
+function widenBuySep() {
+  if (sepStep < SEP_STEPS.length - 1) sepStep += 1;
+  console.log(`[autoBuy] Bybit rejected the gap between two buy ads — they will now sit ₦${buySep()} apart`);
+}
+
+// If `price` is within `sep` of any anchor, move it just below that anchor (cheaper)
+function stepBack(price, anchors, sep) {
+  let p = price;
+  for (let i = 0; i < 10; i++) {
+    const hit = anchors.find((a) => Number.isFinite(a) && Math.abs(p - a) < sep - 1e-9);
+    if (hit === undefined) break;
+    p = Number((hit - sep).toFixed(2));
+  }
+  return p;
+}
+
+// The payment method type IDs on one of your own ads (from the ad itself)
+function ownPaymentTypes(info) {
+  let ids = Array.isArray(info.payments) ? info.payments.map(String).filter(Boolean) : [];
+  if (ids.length === 0 && Array.isArray(info.paymentTerms)) {
+    ids = info.paymentTerms
+      .map((t) => (t && t.paymentType !== undefined && t.paymentType !== null ? String(t.paymentType) : ''))
+      .filter(Boolean);
+  }
+  return [...new Set(ids)];
+}
+
+// Buy ad 1 (low): inside the top 5 of the competitors it can see, never closer than
+// BUY_AD1_MIN_GAP_NGN to buy ad 2
+function computeLowTarget(matched, mainPrice) {
+  const sorted = [...matched]
+    .filter((ad) => Number.isFinite(Number(ad.price)) && Number(ad.price) > 0)
+    .sort((a, b) => Number(b.price) - Number(a.price));
+  if (sorted.length === 0) return { targetPrice: null, reason: 'no_matching_buy_competitor' };
+
+  const n = Math.min(5, sorted.length);
+  const fifth = Number(sorted[n - 1].price);
+  const step = config.autoBuy.outbidStepNgn;
+  let price = Number((fifth + step).toFixed(2));
+  let reason = `just above #${n} (₦${fifth.toFixed(2)}) of the ${sorted.length} usable bids → ₦${price.toFixed(2)}, inside the top 5`;
+
+  const gap = envNumber('BUY_AD1_MIN_GAP_NGN', 3);
+  if (Number.isFinite(mainPrice)) {
+    const cap = Number((mainPrice - gap).toFixed(2));
+    if (price > cap + 1e-9) {
+      reason += ` | held ₦${gap} under buy ad 2 (₦${mainPrice.toFixed(2)}) → ₦${cap.toFixed(2)}`;
+      price = cap;
+    }
+  }
+  if (config.autoBuy.maxPriceNgn > 0 && price > config.autoBuy.maxPriceNgn) {
+    price = Number(config.autoBuy.maxPriceNgn.toFixed(2));
+    reason += ` | capped at AUTO_BUY_MAX_PRICE_NGN ₦${price.toFixed(2)}`;
+  }
+  return { targetPrice: price, reason, topPrices: sorted.slice(0, 5).map((a) => Number(a.price)) };
+}
+
+// Per-ad log memory (so repeated lines are printed once)
+const quietByAd = new Map();
+const sigByAd = new Map();
+function quiet(tag, msg) {
+  if (quietByAd.get(tag) !== msg) {
+    console.log(msg);
+    quietByAd.set(tag, msg);
+  }
+}
+
+// ── Look at one buy ad and fix its price/quantity ─────────
+// st = { key, tag, adId, info, status, online, stuck, needsPost }
+async function applyBuyAd(st, decision, ctx) {
+  const { adId, info, tag, online, needsPost } = st;
+  const { owned, desiredQty, incomingKnown, multi } = ctx;
+  const P = multi ? `[autoBuy] ${tag}:` : '[autoBuy]';
+  const paymentIds = extractPaymentIds(adId, info);
+
+  // Case 1: ad offline (or stuck below the minimum order) and owned below the trigger
+  // → edit it and make sure it is online
+  if (needsPost) {
+    const buyQty = desiredQty;
+    const minFillUsdc = Number(info.minAmount || config.autoBuy.minAmountNgn) / decision.targetPrice;
+
+    if (buyQty <= 0 || buyQty < minFillUsdc) {
+      console.log(`${P} not posting: quantity ${fmt(buyQty)} is below the minimum order (${fmt(minFillUsdc)})`);
+      return { ok: true, action: 'skipped', reason: 'qty_below_min_limit' };
+    }
+
+    console.log(
+      `${P} posting: ${config.autoBuy.targetTotalUsdc} target - ${fmt(owned)} owned = ${fmt(buyQty)} ${config.market.coin} @ ₦${decision.targetPrice}`
+    );
+
+    // Online but stuck below the minimum order → edit quantity/price (MODIFY).
+    // Offline → relist (ACTIVE). If the first one fails, try the other.
+    const firstAction = online ? 'MODIFY' : 'ACTIVE';
+    const otherAction = online ? 'ACTIVE' : 'MODIFY';
+    let lastAction = firstAction;
+    console.log(`${P} sending ${firstAction} (${online ? 'ad is online but below the minimum order' : 'ad is offline'})`);
+
+    let res;
+    try {
+      res = await updateBuyAd(adId, info, decision.targetPrice, buyQty, paymentIds, firstAction);
+    } catch (err) {
+      if (String(err.message).includes('90043')) throw err;
+      console.log(`${P} ${firstAction} failed (${err.message}) — trying ${otherAction}`);
+      lastAction = otherAction;
+      res = await updateBuyAd(adId, info, decision.targetPrice, buyQty, paymentIds, otherAction);
+    }
+
+    let after = await fetchBuyAdInfo(adId);
+    if (Number(after.status) !== 10 && lastAction === 'MODIFY') {
+      console.log(`${P} ad is still not online after the edit — relisting with ACTIVE`);
+      await updateBuyAd(adId, info, decision.targetPrice, buyQty, paymentIds, 'ACTIVE');
+      after = await fetchBuyAdInfo(adId);
+    }
+    const afterStatus = Number(after.status);
+    console.log(
+      `${P} after posting: ${STATUS_LABEL[afterStatus] || `status ${afterStatus}`} | ` +
+        `price ${fmt(after.price)} | left ${fmt(after.lastQuantity ?? after.quantity)} (ad total ${fmt(after.quantity)})` +
+        (afterStatus === 10 ? ' — LIVE' : ' — NOT LIVE, check the ad on Bybit')
+    );
+    return res;
+  }
+
+  // Case 2: ad online → keep BOTH price and quantity in sync every cycle
+  const currentPrice = Number(info.price) || 0;
+  const total = Number(info.quantity);
+  const hasLast = info.lastQuantity !== undefined && info.lastQuantity !== null && info.lastQuantity !== '';
+  const remainingQty = hasLast ? Number(info.lastQuantity) : total;
+
+  const minOrderNgn = Number(info.minAmount) || config.autoBuy.minAmountNgn;
+  const priceSame = Math.abs(currentPrice - decision.targetPrice) <= 0.001;
+
+  // Resize to the wanted quantity unless it would fall below the minimum order
+  // (then the target is nearly reached and the ad is left to wind down).
+  const canResize = desiredQty * decision.targetPrice >= minOrderNgn;
+  const qtySame = !incomingKnown || Math.abs(remainingQty - desiredQty) < QTY_TOLERANCE;
+  const newQty = canResize && !qtySame ? desiredQty : remainingQty;
+  const qtyChanged = newQty !== remainingQty;
+
+  if (!canResize && !qtySame) {
+    quiet(tag, `${P} wanted qty ${fmt(desiredQty)} is below the minimum order — target nearly reached, leaving quantity at ${fmt(remainingQty)}`);
+  }
+
+  if (priceSame && !qtyChanged) {
+    quiet(tag, `${P} in sync: ₦${currentPrice}, ${fmt(remainingQty)} (wanted ${fmt(desiredQty)}) — no edit needed`);
+    return { ok: true, action: 'skipped', reason: 'in_sync' };
+  }
+  quietByAd.delete(tag);
+
+  // Bybit rejects any edit when the value is below the minimum order (912120023).
+  // The ad is about to wind down, so leave it.
+  if (newQty * decision.targetPrice < minOrderNgn) {
+    console.log(
+      `${P} leaving ad as is: ${fmt(newQty)} (~₦${Math.floor(newQty * decision.targetPrice)}) is below the minimum order ₦${minOrderNgn}`
+    );
+    return { ok: true, action: 'skipped', reason: 'below_min_order' };
+  }
+
+  const res = await updateBuyAd(adId, info, decision.targetPrice, newQty, paymentIds);
+  const changes = [];
+  if (!priceSame) changes.push(`price ₦${currentPrice} → ₦${decision.targetPrice}`);
+  if (qtyChanged) {
+    changes.push(
+      `qty ${fmt(remainingQty)} → ${fmt(newQty)} (${config.autoBuy.targetTotalUsdc} target - ${fmt(owned)} owned; remaining + owned was ${fmt(remainingQty + owned)})`
+    );
+  }
+  console.log(`${P} updated: ${changes.join(', ')}`);
+  return res;
+}
+
 // ── Main cycle ────────────────────────────────────────────
 async function runAutoBuyCycle() {
   if (running) return { ok: true, skipped: 'already_running' };
+  try {
+    if (require('./coinManager').isSwitching()) return { ok: true, skipped: 'coin_switch' };
+  } catch (_) {}
   if (buyIsManual()) {
-    logQuiet('[autoBuy] buy ad is in MANUAL mode — nothing is edited (tap "Buy ad" in Telegram to give it back to the bot)');
+    logQuiet('[autoBuy] buy ads are in MANUAL mode — nothing is edited (tap "Buy" in Telegram to give them back to the bot)');
     return { ok: true, skipped: 'manual_mode' };
   }
-  const buyAdId = cleanAdId(config.ads.buyAd1Id);
-  if (!buyAdId) {
+  const plan = buyAdPlan();
+  if (plan.length === 0) {
     return { ok: true, skipped: 'no_buy_ad_id_configured' };
   }
+  const multi = plan.length > 1;
+  const coin = config.market.coin;
 
   running = true;
   let step = 'init';
   try {
-    step = 'getUsdcBalances';
+    step = 'getBalances';
     const { spendable, onHold } = await getUsdcBalances();
 
-    // USDC still coming in from pending buy orders: Bybit has already deducted it
-    // from the ad's remaining quantity, so it must count as owned or the bot would
-    // add it back and then remove it again when the order completes.
+    // Coin still coming in from pending buy orders: Bybit has already deducted it from the
+    // ads' remaining quantity, so it must count as owned or the bot would add it back and
+    // then remove it again when the order completes.
     let incoming = 0;
     let incomingKnown = true;
     try {
@@ -314,51 +517,66 @@ async function runAutoBuyCycle() {
       console.log(`[autoBuy] could not read pending buy orders (${err.message}) — not changing the quantity this cycle`);
     }
 
+    // The target is the TOTAL for the coin: every buy ad shows the same wanted quantity
     const owned = spendable + onHold + incoming;
     const desiredQty = floor2(Math.max(0, config.autoBuy.targetTotalUsdc - owned));
-
-    step = `fetchBuyAdInfo(${buyAdId})`;
-    const info = await fetchBuyAdInfo(buyAdId);
-    const status = Number(info.status);
-    const online = status === 10; // 10 = online, 20 = offline, 30 = completed
     const trigger = config.autoBuy.triggerBelowUsdc;
 
-    // An "online" ad whose remaining value is below the minimum order is dead:
-    // treat it like an offline ad so it gets reposted when the trigger hits.
-    const remainingNow = Number(info.lastQuantity ?? info.quantity) || 0;
-    const minOrderNow = Number(info.minAmount) || config.autoBuy.minAmountNgn;
-    const stuck = online && remainingNow * (Number(info.price) || 0) < minOrderNow;
-    const needsPost = !online || stuck;
-
-    const statusSig = [fmt(spendable), fmt(onHold), fmt(incoming), status, stuck, fmt(info.price), fmt(info.lastQuantity ?? info.quantity)].join('|');
-    if (statusSig !== lastStatusSig) {
-      lastStatusSig = statusSig;
-      console.log(
-        `[autoBuy] USDC: spendable ${fmt(spendable)} + sell hold ${fmt(onHold)} + buy incoming ${fmt(incoming)} = ${fmt(owned)} owned | ` +
-          `wanted buy qty ${config.autoBuy.targetTotalUsdc} - ${fmt(owned)} = ${fmt(desiredQty)} | trigger < ${trigger}`
-      );
-      console.log(
-        `[autoBuy] buy ad is ${STATUS_LABEL[status] || `status ${status}`}${stuck ? ' [below minimum order]' : ''} ` +
-          `at ₦${fmt(info.price)}, ${fmt(info.lastQuantity ?? info.quantity)} USDC left`
-      );
+    // Read every buy ad
+    const states = [];
+    for (const item of plan) {
+      if (states.length) await sleep(300);
+      step = `fetchBuyAdInfo(${item.adId})`;
+      try {
+        const info = await fetchBuyAdInfo(item.adId);
+        const status = Number(info.status);
+        const online = status === 10; // 10 = online, 20 = offline, 30 = completed
+        // An "online" ad whose remaining value is below the minimum order is dead:
+        // treat it like an offline ad so it gets reposted when the trigger hits.
+        const remainingNow = Number(info.lastQuantity ?? info.quantity) || 0;
+        const minOrderNow = Number(info.minAmount) || config.autoBuy.minAmountNgn;
+        const stuck = online && remainingNow * (Number(info.price) || 0) < minOrderNow;
+        states.push({ ...item, info, status, online, stuck, needsPost: !online || stuck });
+      } catch (err) {
+        console.log(`[autoBuy] ${item.tag}: could not read the ad (${err.message})`);
+        states.push({ ...item, error: err.message });
+      }
     }
 
-    // Needs posting but you already own enough USDC → nothing to do.
-    if (needsPost && owned >= trigger) {
-      logQuiet(
-        `[autoBuy] idle: owned ${fmt(owned)} is not below ${trigger} and the buy ad is ${stuck ? 'below the minimum order' : 'offline'}`
+    const statusSig = [coin, fmt(spendable), fmt(onHold), fmt(incoming)]
+      .concat(states.map((st) => (st.error ? 'err' : [st.status, st.stuck, fmt(st.info.price), fmt(st.info.lastQuantity ?? st.info.quantity)].join(':'))))
+      .join('|');
+    if (sigByAd.get('all') !== statusSig) {
+      sigByAd.set('all', statusSig);
+      console.log(
+        `[autoBuy] ${coin}: spendable ${fmt(spendable)} + sell hold ${fmt(onHold)} + buy incoming ${fmt(incoming)} = ${fmt(owned)} owned | ` +
+          `wanted buy qty ${config.autoBuy.targetTotalUsdc} - ${fmt(owned)} = ${fmt(desiredQty)} | trigger < ${trigger}`
       );
+      for (const st of states) {
+        if (st.error) continue;
+        console.log(
+          `[autoBuy] ${st.tag} is ${STATUS_LABEL[st.status] || `status ${st.status}`}${st.stuck ? ' [below minimum order]' : ''} ` +
+            `at ₦${fmt(st.info.price)}, ${fmt(st.info.lastQuantity ?? st.info.quantity)} left`
+        );
+      }
+    }
+
+    // An ad that needs posting while you already own enough → nothing to do for it
+    const work = states.filter((st) => !st.error && !(st.needsPost && owned >= trigger));
+    if (work.length === 0) {
+      logQuiet(`[autoBuy] idle: owned ${fmt(owned)} is not below ${trigger} and the buy ad${multi ? 's are' : ' is'} offline or below the minimum order`);
       return { ok: true, action: 'idle', spendable };
     }
     lastQuietMsg = null;
 
+    // One market read serves every ad
     step = 'fetchLiveBuyAds';
     const marketBuyAds = await fetchLiveBuyAds(20);
     const others = excludeOwnAds(marketBuyAds);
     const reliable = others.filter(isGenuineBuyer);
     const narrow = reliable.filter((ad) => !spreadOk(ad));
     const genuine = reliable.filter(spreadOk);
-    const matched = genuine.filter(matchesBuyMarketFilters);
+    const matched = genuine.filter((ad) => matchesBuyMarketFilters(ad));
 
     // Say WHO was ignored and WHY, but only when that list changes
     const ignored = narrow.map(
@@ -370,138 +588,122 @@ async function runAutoBuyCycle() {
       ignored.forEach((l) => console.log(`[autoBuy]${l}`));
     }
 
+    // ── Targets ───────────────────────────────────────────
     step = 'computeBuyTarget';
-    const decision = computeBuyTarget(matched);
-    if (!decision.targetPrice) {
+    const byKey = Object.fromEntries(states.map((st) => [st.key, st]));
+    const decisions = {};
+
+    decisions.main = computeBuyTarget(matched);
+    if (!decisions.main.targetPrice) {
       console.log(
-        `[autoBuy] market: ${marketBuyAds.length} ads, ${genuine.length} count as competition, 0 usable (need ≥ ${config.autoBuy.minCompetitorQtyUsdc} USDC and range covering ₦${config.autoBuy.filterFiatNgn}) — skipping`
+        `[autoBuy] market: ${marketBuyAds.length} ads, ${genuine.length} count as competition, 0 usable (need ≥ ${config.autoBuy.minCompetitorQtyUsdc} and range covering ₦${config.autoBuy.filterFiatNgn})${multi ? ' — buy ad 2 skipped' : ' — skipping'}`
       );
-      return { ok: true, action: 'skipped', reason: decision.reason };
+      if (!multi) return { ok: true, action: 'skipped', reason: decisions.main.reason };
     }
 
     const lowQty = genuine.filter(
       (ad) => (Number(ad.lastQuantity ?? ad.quantity) || 0) < config.autoBuy.minCompetitorQtyUsdc
     ).length;
     const rangeOut = genuine.length - matched.length - lowQty;
-    const marketSig = [decision.targetPrice, decision.topPrices.join(','), narrow.length, matched.length].join('|');
+    const marketSig = decisions.main.targetPrice
+      ? [decisions.main.targetPrice, decisions.main.topPrices.join(','), narrow.length, matched.length].join('|')
+      : 'none';
     if (marketSig !== lastMarketSig) {
       lastMarketSig = marketSig;
       console.log(
         `[autoBuy] market: ${marketBuyAds.length} ads → ${reliable.length} reliable → ${genuine.length} after limits check ` +
           `(${narrow.length} narrow limits) → ${matched.length} usable ` +
-          `(${lowQty} under ${config.autoBuy.minCompetitorQtyUsdc} USDC, ${rangeOut} range excludes ₦${config.autoBuy.filterFiatNgn})`
+          `(${lowQty} under ${config.autoBuy.minCompetitorQtyUsdc}, ${rangeOut} range excludes ₦${config.autoBuy.filterFiatNgn})`
       );
-      console.log(`[autoBuy] top usable bids: ${decision.topPrices.join(', ')} | top-10 average ${decision.avgTop10}`);
-      console.log(`[autoBuy] my bid ₦${decision.targetPrice}: ${decision.reason} (+₦${config.autoBuy.outbidStepNgn})`);
+      if (decisions.main.targetPrice) {
+        console.log(`[autoBuy] top usable bids: ${decisions.main.topPrices.join(', ')} | top-10 average ${decisions.main.avgTop10}`);
+        console.log(`[autoBuy] ${multi ? 'buy ad 2' : 'my'} bid ₦${decisions.main.targetPrice}: ${decisions.main.reason} (+₦${config.autoBuy.outbidStepNgn})`);
+      }
     }
 
-    step = 'extractPaymentIds';
-    const paymentIds = extractPaymentIds(buyAdId, info);
+    if (multi) {
+      const sep = buySep();
+      const mainSt = byKey.main;
+      const mainPrice = decisions.main.targetPrice ||
+        (mainSt && mainSt.info && mainSt.online ? Number(mainSt.info.price) : null);
 
-    // Case 1: ad offline (or stuck below the minimum order) and spendable below
-    // trigger → edit it and make sure it is online
-    if (needsPost) {
-      const buyQty = desiredQty;
-      const minFillUsdc =
-        Number(info.minAmount || config.autoBuy.minAmountNgn) / decision.targetPrice;
-
-      if (buyQty <= 0 || buyQty < minFillUsdc) {
-        console.log(
-          `[autoBuy] not posting: quantity ${fmt(buyQty)} USDC is below the minimum order (${fmt(minFillUsdc)} USDC)`
-        );
-        return { ok: true, action: 'skipped', reason: 'qty_below_min_limit' };
+      // Buy ad 3: competitors with the same payment methods as buy ad 3 itself
+      if (byKey.payments && !byKey.payments.error) {
+        const mine = new Set(ownPaymentTypes(byKey.payments.info));
+        const sameMethod = matched.filter((ad) => Array.isArray(ad.payments) && ad.payments.some((p) => mine.has(String(p))));
+        const d3 = mine.size === 0
+          ? { targetPrice: null, reason: 'buy ad 3 has no payment method type IDs' }
+          : computeBuyTarget(sameMethod);
+        if (d3.targetPrice && Number.isFinite(mainPrice)) {
+          const moved = stepBack(d3.targetPrice, [mainPrice], sep);
+          if (moved !== d3.targetPrice) {
+            d3.reason += ` | ₦${d3.targetPrice} is within ₦${sep} of buy ad 2 (₦${mainPrice.toFixed(2)}) → stepping back to ₦${moved}`;
+            d3.targetPrice = moved;
+          }
+        }
+        decisions.payments = d3;
+        const sig3 = `${d3.targetPrice}|${sameMethod.length}|${[...mine].join(',')}`;
+        if (sigByAd.get('p3') !== sig3) {
+          sigByAd.set('p3', sig3);
+          console.log(
+            `[autoBuy] buy ad 3: ${sameMethod.length} usable bids share my payment types (${[...mine].join(', ') || 'none'}) → ` +
+              (d3.targetPrice ? `bid ₦${d3.targetPrice}: ${d3.reason}` : `nothing to follow (${d3.reason})`)
+          );
+        }
       }
 
-      console.log(
-        `[autoBuy] posting buy ad: ${config.autoBuy.targetTotalUsdc} target - ${fmt(owned)} owned = ${fmt(buyQty)} USDC @ ₦${decision.targetPrice}`
-      );
+      // Buy ad 1: low, inside the top 5 of the competitors whose limits include ₦10,000
+      if (byKey.low && !byKey.low.error) {
+        const lowFiat = envNumber('BUY_AD1_FILTER_FIAT_NGN', 10000);
+        const lowMatched = genuine.filter((ad) => matchesBuyMarketFilters(ad, lowFiat));
+        const d1 = computeLowTarget(lowMatched, mainPrice);
+        if (d1.targetPrice) {
+          const anchors = [mainPrice, decisions.payments && decisions.payments.targetPrice].filter((v) => Number.isFinite(v));
+          const moved = stepBack(d1.targetPrice, anchors, sep);
+          if (moved !== d1.targetPrice) {
+            d1.reason += ` | too close to another of my buy ads → ₦${moved}`;
+            d1.targetPrice = moved;
+          }
+        }
+        decisions.low = d1;
+        const sig1 = `${d1.targetPrice}|${lowMatched.length}`;
+        if (sigByAd.get('low') !== sig1) {
+          sigByAd.set('low', sig1);
+          console.log(
+            `[autoBuy] buy ad 1: ${lowMatched.length} usable bids with limits covering ₦${lowFiat} → ` +
+              (d1.targetPrice ? `bid ₦${d1.targetPrice}: ${d1.reason}` : `nothing to follow (${d1.reason})`)
+          );
+        }
+      }
+    }
 
-      step = 'updateBuyAd(post)';
-      // Online but stuck below the minimum order → edit quantity/price (MODIFY).
-      // Offline → relist (ACTIVE). If the first one fails, try the other.
-      const firstAction = online ? 'MODIFY' : 'ACTIVE';
-      const otherAction = online ? 'ACTIVE' : 'MODIFY';
-      let lastAction = firstAction;
-      console.log(
-        `[autoBuy] sending ${firstAction} (${online ? 'ad is online but below the minimum order' : 'ad is offline'})`
-      );
-
-      let res;
+    // ── Apply, one ad at a time (a problem on one ad never stops the others) ──
+    const ctx = { owned, desiredQty, incomingKnown, multi };
+    const results = [];
+    for (const st of states) {
+      if (st.error) { results.push({ ok: false, step: 'read', error: st.error }); continue; }
+      if (st.needsPost && owned >= trigger) continue; // idle ad
+      const dec = decisions[st.key];
+      if (!dec || !dec.targetPrice) {
+        results.push({ ok: true, action: 'skipped', reason: (dec && dec.reason) || 'no_target' });
+        continue;
+      }
+      step = `apply ${st.tag}`;
       try {
-        res = await updateBuyAd(buyAdId, info, decision.targetPrice, buyQty, paymentIds, firstAction);
+        results.push(await applyBuyAd(st, dec, ctx));
       } catch (err) {
-        console.log(`[autoBuy] ${firstAction} failed (${err.message}) — trying ${otherAction}`);
-        lastAction = otherAction;
-        res = await updateBuyAd(buyAdId, info, decision.targetPrice, buyQty, paymentIds, otherAction);
+        if (String(err.message).includes('90043')) {
+          widenBuySep();
+          results.push({ ok: true, action: 'skipped', reason: 'collision' });
+        } else {
+          console.error(`[autoBuy] ${st.tag} error at step=${step}:`, err.message);
+          results.push({ ok: false, step, error: err.message });
+        }
       }
-
-      step = 'confirm(post)';
-      let after = await fetchBuyAdInfo(buyAdId);
-      if (Number(after.status) !== 10 && lastAction === 'MODIFY') {
-        console.log('[autoBuy] ad is still not online after the edit — relisting with ACTIVE');
-        await updateBuyAd(buyAdId, info, decision.targetPrice, buyQty, paymentIds, 'ACTIVE');
-        after = await fetchBuyAdInfo(buyAdId);
-      }
-      const afterStatus = Number(after.status);
-      console.log(
-        `[autoBuy] after posting: ${STATUS_LABEL[afterStatus] || `status ${afterStatus}`} | ` +
-          `price ${fmt(after.price)} | USDC left ${fmt(after.lastQuantity ?? after.quantity)} (ad total ${fmt(after.quantity)})` +
-          (afterStatus === 10 ? ' — LIVE' : ' — NOT LIVE, check the ad on Bybit')
-      );
-      return res;
     }
 
-    // Case 2: ad online → keep BOTH price and quantity in sync every cycle
-    const currentPrice = Number(info.price) || 0;
-    const total = Number(info.quantity);
-    const hasLast =
-      info.lastQuantity !== undefined && info.lastQuantity !== null && info.lastQuantity !== '';
-    const remainingQty = hasLast ? Number(info.lastQuantity) : total;
-
-    const minOrderNgn = Number(info.minAmount) || config.autoBuy.minAmountNgn;
-    const priceSame = Math.abs(currentPrice - decision.targetPrice) <= 0.001;
-
-    // Resize to the wanted quantity unless it would fall below the minimum order
-    // (then the target is nearly reached and the ad is left to wind down).
-    const canResize = desiredQty * decision.targetPrice >= minOrderNgn;
-    const qtySame = !incomingKnown || Math.abs(remainingQty - desiredQty) < QTY_TOLERANCE;
-    const newQty = canResize && !qtySame ? desiredQty : remainingQty;
-    const qtyChanged = newQty !== remainingQty;
-
-    if (!canResize && !qtySame) {
-      logQuiet(
-        `[autoBuy] wanted qty ${fmt(desiredQty)} USDC is below the minimum order — target nearly reached, leaving quantity at ${fmt(remainingQty)}`
-      );
-    }
-
-    if (priceSame && !qtyChanged) {
-      logQuiet(
-        `[autoBuy] buy ad in sync: ₦${currentPrice}, ${fmt(remainingQty)} USDC (wanted ${fmt(desiredQty)}) — no edit needed`
-      );
-      return { ok: true, action: 'skipped', reason: 'in_sync' };
-    }
-    lastQuietMsg = null;
-
-    // Bybit rejects any edit when the value is below the minimum order
-    // (error 912120023). The ad is about to wind down, so leave it.
-    if (newQty * decision.targetPrice < minOrderNgn) {
-      console.log(
-        `[autoBuy] leaving ad as is: ${fmt(newQty)} USDC (~₦${Math.floor(newQty * decision.targetPrice)}) is below the minimum order ₦${minOrderNgn}`
-      );
-      return { ok: true, action: 'skipped', reason: 'below_min_order' };
-    }
-
-    step = 'updateBuyAd(sync)';
-    const res = await updateBuyAd(buyAdId, info, decision.targetPrice, newQty, paymentIds);
-    const changes = [];
-    if (!priceSame) changes.push(`price ₦${currentPrice} → ₦${decision.targetPrice}`);
-    if (qtyChanged) {
-      changes.push(
-        `qty ${fmt(remainingQty)} → ${fmt(newQty)} USDC (${config.autoBuy.targetTotalUsdc} target - ${fmt(owned)} owned; remaining + owned was ${fmt(remainingQty + owned)})`
-      );
-    }
-    console.log(`[autoBuy] buy ad updated: ${changes.join(', ')}`);
-    return res;
+    const bad = results.find((r) => r && r.ok === false);
+    return bad ? { ok: false, step: bad.step, error: bad.error } : results[0] || { ok: true };
   } catch (err) {
     console.error(`[autoBuy] cycle error at step=${step}:`, err.message);
     return { ok: false, step, error: err.message };

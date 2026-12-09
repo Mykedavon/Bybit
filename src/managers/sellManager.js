@@ -10,6 +10,7 @@ const { scheduleP2P } = require('../bybit/p2pRaw');
 const { spreadNeed, spreadOk, describeNarrow } = require('./limitFilter');
 const db = require('../db');
 const config = require('../config');
+const coins = require('../coins');
 
 // Sell-price Manual mode (Telegram button): the market is not even fetched.
 function sellPriceManual() {
@@ -54,7 +55,7 @@ function maxOrderOk(ad) {
 
 // Ad 3 is optional: set SELL_AD_3_ID in the env to switch it on.
 function ad3Id() {
-  return String(process.env.SELL_AD_3_ID || '').trim();
+  return String(config.ads.sellAd3Id || '').trim();
 }
 
 // ── Exclude your own ads from the competitor list ─────────
@@ -121,7 +122,7 @@ function computeTarget(competitorPool) {
 // 3. Keep ads that are reliable, have wide enough limits, and accept at least one of
 //    ad 3's payment method type IDs.
 const AD3_PAY_CACHE_MS = 10 * 60 * 1000;
-let ad3Pay = { ids: null, at: 0 };
+let ad3Pay = { coin: null, ids: null, at: 0 };
 let lastAd3Sig = null;
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -154,10 +155,10 @@ async function callWithRetry(label, fn, attempts = 4) {
 
 // One wide read of the sell market (up to 300 ads), shared by ad 3 and the ad 2
 // follow mode so they do not each cost an API call. Cached for 20 seconds.
-let wideCache = { at: 0, ads: null };
+let wideCache = { coin: null, at: 0, ads: null };
 
 async function readWideMarket() {
-  if (wideCache.ads && Date.now() - wideCache.at < 20 * 1000) return wideCache.ads;
+  if (wideCache.ads && wideCache.coin === config.market.coin && Date.now() - wideCache.at < 20 * 1000) return wideCache.ads;
 
   const size = Math.min(300, Math.max(20, Number(process.env.AD3_FETCH_COUNT) || 100));
   const res = await callWithRetry('market list', () =>
@@ -179,7 +180,7 @@ async function readWideMarket() {
       quantity: Number(ad.lastQuantity ?? ad.quantity) || 0,
     };
   });
-  wideCache = { at: Date.now(), ads };
+  wideCache = { coin: config.market.coin, at: Date.now(), ads };
   return ads;
 }
 
@@ -189,7 +190,7 @@ async function readWideMarket() {
 // under that one seller's ad (while their ad is online).
 // The seller is looked up by nickname (not case sensitive) in the wide market read.
 async function findFollowTarget() {
-  const f = db.getFollow();
+  const f = db.getFollow(config.market.coin);
   if (!f.enabled) return null;
 
   const name = String(f.username || '').trim();
@@ -233,13 +234,13 @@ async function findFollowTarget() {
 }
 
 async function getAd3PaymentTypes() {
-  const override = String(process.env.AD3_PAYMENT_TYPE_IDS || '')
+  const override = String(coins.env('AD3_PAYMENT_TYPE_IDS') || '')
     .split(',')
     .map((x) => x.trim())
     .filter(Boolean);
   if (override.length) return override;
 
-  if (ad3Pay.ids && Date.now() - ad3Pay.at < AD3_PAY_CACHE_MS) return ad3Pay.ids;
+  if (ad3Pay.ids && ad3Pay.coin === config.market.coin && Date.now() - ad3Pay.at < AD3_PAY_CACHE_MS) return ad3Pay.ids;
 
   const res = await callWithRetry('read ad 3', () => client.getAdInfo(ad3Id()));
   const info = res.result || res;
@@ -254,7 +255,7 @@ async function getAd3PaymentTypes() {
   if (ids.length === 0) throw new Error('ad 3 has no payment method type IDs');
 
   ad3Ids_log(ids, info);
-  ad3Pay = { ids, at: Date.now() };
+  ad3Pay = { coin: config.market.coin, ids, at: Date.now() };
   return ids;
 }
 

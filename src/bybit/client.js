@@ -54,6 +54,8 @@ const client = {
   },
   getAdInfo: (itemId) => p2p.getAdDetails({ itemId: String(itemId) }),
   updateAd: (params) => p2p.updateAd(params),
+  // Remove Ad: takes the ad off the market (Bybit: POST /v5/p2p/item/cancel)
+  removeAd: (itemId) => rawBybitPost('/v5/p2p/item/cancel', { itemId: String(itemId) }),
 
   // ── Orders & Wallet ────────────────────────────────────────
   getMyOrders: (params) => p2p.getOrders(params),
