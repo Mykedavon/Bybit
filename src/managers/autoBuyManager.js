@@ -430,7 +430,11 @@ async function applyBuyAd(st, decision, ctx) {
     console.log(
       `${P} after posting: ${STATUS_LABEL[afterStatus] || `status ${afterStatus}`} | ` +
         `price ${fmt(after.price)} | left ${fmt(after.lastQuantity ?? after.quantity)} (ad total ${fmt(after.quantity)})` +
-        (afterStatus === 10 ? ' — LIVE' : ' — NOT LIVE, check the ad on Bybit')
+        (afterStatus === 10
+          ? ' — LIVE'
+          : afterStatus === 5
+            ? ' — Bybit is still starting it (status 5), it should be online on the next check'
+            : ' — NOT LIVE, check the ad on Bybit')
     );
     return res;
   }
@@ -631,9 +635,16 @@ async function runAutoBuyCycle() {
       if (byKey.payments && !byKey.payments.error) {
         const mine = new Set(ownPaymentTypes(byKey.payments.info));
         const sameMethod = matched.filter((ad) => Array.isArray(ad.payments) && ad.payments.some((p) => mine.has(String(p))));
-        const d3 = mine.size === 0
+        let d3 = mine.size === 0
           ? { targetPrice: null, reason: 'buy ad 3 has no payment method type IDs' }
           : computeBuyTarget(sameMethod);
+        let usedFallback = false;
+        // Nobody shares its payment methods: price it from the general market (same rules as
+        // buy ad 2), then it steps back from ad 2 below, so it still gets posted
+        if (!d3.targetPrice && matched.length > 0) {
+          d3 = computeBuyTarget(matched);
+          usedFallback = true;
+        }
         if (d3.targetPrice && Number.isFinite(mainPrice)) {
           const moved = stepBack(d3.targetPrice, [mainPrice], sep);
           if (moved !== d3.targetPrice) {
@@ -642,11 +653,12 @@ async function runAutoBuyCycle() {
           }
         }
         decisions.payments = d3;
-        const sig3 = `${d3.targetPrice}|${sameMethod.length}|${[...mine].join(',')}`;
+        const sig3 = `${d3.targetPrice}|${sameMethod.length}|${[...mine].join(',')}|${usedFallback}`;
         if (sigByAd.get('p3') !== sig3) {
           sigByAd.set('p3', sig3);
           console.log(
             `[autoBuy] buy ad 3: ${sameMethod.length} usable bids share my payment types (${[...mine].join(', ') || 'none'}) → ` +
+              (usedFallback ? '(none → using the general market instead) ' : '') +
               (d3.targetPrice ? `bid ₦${d3.targetPrice}: ${d3.reason}` : `nothing to follow (${d3.reason})`)
           );
         }
@@ -655,8 +667,15 @@ async function runAutoBuyCycle() {
       // Buy ad 1: low, inside the top 5 of the competitors whose limits include ₦10,000
       if (byKey.low && !byKey.low.error) {
         const lowFiat = envNumber('BUY_AD1_FILTER_FIAT_NGN', 10000);
-        const lowMatched = genuine.filter((ad) => matchesBuyMarketFilters(ad, lowFiat));
-        const d1 = computeLowTarget(lowMatched, mainPrice);
+        let lowMatched = genuine.filter((ad) => matchesBuyMarketFilters(ad, lowFiat));
+        let d1 = computeLowTarget(lowMatched, mainPrice);
+        let low1Fallback = false;
+        // No bid covers ₦10,000: use the bids buy ad 2 sees (still held ₦3 under ad 2 below)
+        if (!d1.targetPrice && matched.length > 0) {
+          lowMatched = matched;
+          d1 = computeLowTarget(matched, mainPrice);
+          low1Fallback = true;
+        }
         if (d1.targetPrice) {
           const anchors = [mainPrice, decisions.payments && decisions.payments.targetPrice].filter((v) => Number.isFinite(v));
           const moved = stepBack(d1.targetPrice, anchors, sep);
@@ -666,11 +685,11 @@ async function runAutoBuyCycle() {
           }
         }
         decisions.low = d1;
-        const sig1 = `${d1.targetPrice}|${lowMatched.length}`;
+        const sig1 = `${d1.targetPrice}|${lowMatched.length}|${low1Fallback}`;
         if (sigByAd.get('low') !== sig1) {
           sigByAd.set('low', sig1);
           console.log(
-            `[autoBuy] buy ad 1: ${lowMatched.length} usable bids with limits covering ₦${lowFiat} → ` +
+            `[autoBuy] buy ad 1: ${lowMatched.length} usable bids${low1Fallback ? ` (none covers ₦${lowFiat}, so the general market is used)` : ` with limits covering ₦${lowFiat}`} → ` +
               (d1.targetPrice ? `bid ₦${d1.targetPrice}: ${d1.reason}` : `nothing to follow (${d1.reason})`)
           );
         }
