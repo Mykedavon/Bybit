@@ -603,7 +603,25 @@ async function runAutoBuyCycle() {
     const byKey = Object.fromEntries(states.map((st) => [st.key, st]));
     const decisions = {};
 
-    decisions.main = computeBuyTarget(matched);
+    // With fewer than 2 usable bids there is no #2 to measure the gap against, so a lone top bid
+    // would always be chased. Use the best ad below it (any size/limits) as the reference #2,
+    // so the AUTO_BUY_MAX_SPREAD_NGN rule still works.
+    let mainPool = matched;
+    if (matched.length === 1) {
+      const top = matched[0];
+      const below = genuine
+        .filter((ad) => ad !== top && Number(ad.price) > 0 && Number(ad.price) < Number(top.price))
+        .sort((a, b) => Number(b.price) - Number(a.price))
+        .slice(0, 2);
+      if (below.length) {
+        mainPool = [top, ...below];
+        console.log(
+          `[autoBuy] only 1 usable bid (₦${Number(top.price).toFixed(2)}) — using the next ads down as reference: ` +
+            below.map((a) => `₦${Number(a.price).toFixed(2)}`).join(', ')
+        );
+      }
+    }
+    decisions.main = computeBuyTarget(mainPool);
     if (!decisions.main.targetPrice) {
       console.log(
         `[autoBuy] market: ${marketBuyAds.length} ads, ${genuine.length} count as competition, 0 usable (need ≥ ${config.autoBuy.minCompetitorQtyUsdc} and range covering ₦${config.autoBuy.filterFiatNgn})${multi ? ' — buy ad 2 skipped' : ' — skipping'}`
