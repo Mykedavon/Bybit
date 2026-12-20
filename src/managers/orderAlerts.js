@@ -132,7 +132,7 @@ async function counterpartyInfo(order, detail) {
     name: pick(info, ['nickName', 'nickname']) || pick(detail, ['targetNickName']) || pick(order, ['targetNickName']) || 'n/a',
     completion: completion || 'n/a',
     rating: rating || 'n/a',
-    release: rel !== null ? `${rel} min` : 'n/a',
+    release: rel !== null ? `${rel} ${Number(rel) === 1 ? 'minute' : 'minutes'}` : 'n/a',
   };
 }
 
@@ -146,14 +146,12 @@ function chooseTerm(detail) {
   return list.find((t) => t && t.accountNo) || list[0] || null;
 }
 
-// Every detail of the seller's payment method, in the order of the card template.
-// Known fields get their own label and icon; any other filled-in field Bybit returns
-// (branch, mobile, CLABE, notes, extra fields ...) is listed too.
-const TERM_SHOWN = [
-  ['bankName', '🏦', 'Bank Name'],
+// Every detail of the seller's payment method, in the order of the card template:
+//   Payment Method / Bank Name / (Branch) / Account Number / Account Name / extra fields.
+// Bybit keeps the method name ("Opay") and the labels of the extra fields ("Account Type")
+// in a nested config block, so those are searched for there.
+const TERM_MORE = [
   ['branchName', '🏢', 'Branch'],
-  ['accountNo', '🔢', 'Bank Number'],
-  ['realName', '👤', 'Account Name'],
   ['firstName', '👤', 'First Name'],
   ['lastName', '👤', 'Last Name'],
   ['secondLastName', '👤', 'Second Last Name'],
@@ -164,34 +162,127 @@ const TERM_SHOWN = [
   ['concept', '📝', 'Concept'],
   ['payMessage', '📝', 'Note'],
 ];
+const TERM_CORE = new Set(['bankName', 'accountNo', 'realName']);
 const TERM_SKIP = new Set([
   'id', 'paymentType', 'visible', 'online', 'qrcode', 'paymentTemplateVersion', 'paymentConfigVo',
   'paymentName', 'paymentTypeName', 'paymentMethodName', 'itemId', 'accountId', 'userId',
 ]);
 const PAYMENT_TYPE_NAMES = { 14: 'Bank Transfer' };
+const DEFAULT_EXTRA_LABELS = { paymentExt1: 'Account Type' };
 
 const humanize = (k) =>
   String(k).replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/^./, (c) => c.toUpperCase());
 const scalar = (v) => v !== undefined && v !== null && v !== '' && typeof v !== 'object' && typeof v !== 'boolean';
 
-function paymentLines(term) {
-  const method =
-    pick(term, ['paymentName', 'paymentTypeName', 'paymentMethodName']) ||
-    PAYMENT_TYPE_NAMES[Number(term.paymentType)] ||
-    'Bank Transfer';
-  const lines = [`📌 <b>Payment Method:</b> 🏦 ${esc(method)}`];
-  const used = new Set();
-  for (const [key, icon, label] of TERM_SHOWN) {
-    used.add(key);
-    if (!scalar(term[key])) continue;
-    const value = key === 'accountNo' ? `<code>${esc(term[key])}</code>` : esc(term[key]);
-    lines.push(`${icon} <b>${label}:</b> ${value}`);
+// First string found under `key`, looking a few levels deep
+function deepFind(obj, key, depth = 4) {
+  if (!obj || typeof obj !== 'object' || depth < 0) return null;
+  if (typeof obj[key] === 'string' && obj[key]) return obj[key];
+  for (const v of Object.values(obj)) {
+    if (v && typeof v === 'object') {
+      const hit = deepFind(v, key, depth - 1);
+      if (hit) return hit;
+    }
   }
+  return null;
+}
+
+// A paymentName anywhere in the order detail that belongs to this payment type
+function methodFromDetail(detail, paymentType, depth = 4) {
+  if (!detail || typeof detail !== 'object' || depth < 0) return null;
+  if (typeof detail.paymentName === 'string' && detail.paymentName &&
+      (detail.paymentType === undefined || String(detail.paymentType) === String(paymentType))) {
+    return detail.paymentName;
+  }
+  for (const v of Object.values(detail)) {
+    if (v && typeof v === 'object') {
+      const hit = methodFromDetail(v, paymentType, depth - 1);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+const NAME_KEY = /^(payment(type|method)?name|methodname|paytypename|paymentnamelabel)$/i;
+function deepFindRe(obj, depth = 4) {
+  if (!obj || typeof obj !== 'object' || depth < 0) return null;
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'string' && v && NAME_KEY.test(k)) return v;
+  }
+  for (const v of Object.values(obj)) {
+    if (v && typeof v === 'object') {
+      const hit = deepFindRe(v, depth - 1);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function methodName(term, detail) {
+  return (
+    pick(term, ['paymentName', 'paymentTypeName', 'paymentMethodName']) ||
+    deepFind(term, 'paymentName') ||
+    deepFindRe(term) ||
+    methodFromDetail(detail, term.paymentType) ||
+    deepFindRe(detail) ||
+    methodFromDetail(detail, term.paymentType) ||
+    PAYMENT_TYPE_NAMES[Number(term.paymentType)] ||
+    pick(term, ['bankName']) ||
+    'Bank Transfer'
+  );
+}
+
+// Labels Bybit shows for the extra fields on its order page ("Account Type" ...)
+function extraLabels(term) {
+  const labels = { ...DEFAULT_EXTRA_LABELS };
+  const cfg = term.paymentConfigVo;
+  const items = cfg && Array.isArray(cfg.items) ? cfg.items : [];
+  for (const it of items) {
+    if (!it || typeof it !== 'object') continue;
+    const label = pick(it, ['name', 'label', 'title', 'displayName']);
+    if (!label) continue;
+    for (const k of ['type', 'key', 'field', 'fieldName', 'id', 'code', 'paramName']) {
+      const v = it[k];
+      if (typeof v === 'string' && Object.prototype.hasOwnProperty.call(term, v)) {
+        labels[v] = String(label);
+        break;
+      }
+    }
+  }
+  return labels;
+}
+
+function paymentLines(term, detail) {
+  const method = methodName(term, detail);
+  const lines = [`📌 <b>Payment Method:</b> 🏦 ${esc(method)}`];
+  lines.push(`🏦 <b>Bank Name:</b> ${esc(scalar(term.bankName) ? term.bankName : method)}`);
+  const used = new Set(TERM_CORE);
+  for (const [key, icon, label] of TERM_MORE) {
+    used.add(key);
+    if (key === 'firstName' || key === 'lastName' || key === 'secondLastName') {
+      if (scalar(term.realName)) continue; // the full name is already shown
+    }
+    if (scalar(term[key])) lines.push(`${icon} <b>${label}:</b> ${esc(term[key])}`);
+  }
+  if (scalar(term.accountNo)) lines.push(`🔢 <b>Account Number:</b> <code>${esc(term.accountNo)}</code>`);
+  if (scalar(term.realName)) lines.push(`👤 <b>Account Name:</b> ${esc(term.realName)}`);
+  const labels = extraLabels(term);
   for (const key of Object.keys(term)) {
     if (used.has(key) || TERM_SKIP.has(key) || !scalar(term[key])) continue;
-    lines.push(`▫️ <b>${esc(humanize(key))}:</b> ${esc(term[key])}`);
+    lines.push(`▫️ <b>${esc(labels[key] || humanize(key))}:</b> ${esc(term[key])}`);
   }
   return lines;
+}
+
+// Logged once, with long digit strings masked, so a payment type that shows up wrong
+// can be checked against what Bybit really sent
+function logTermOnce(term) {
+  if (loggedKeys.has('payment term')) return;
+  loggedKeys.add('payment term');
+  try {
+    const masked = JSON.stringify(term).replace(/\d(?=\d{3})/g, 'x');
+    console.log(`[orderAlerts] payment term as sent by Bybit (digits masked): ${masked.slice(0, 1500)}`);
+  } catch (_) {}
 }
 
 async function sendCard(text, replyMarkup) {
@@ -255,22 +346,21 @@ async function runBuy(order) {
     );
     console.log(`[orderAlerts] buy order ${id}: marked as paid`);
 
+    logTermOnce(term);
+    logKeysOnce('order info', detail);
     const lines = [
-      `💰 <b>NEW ORDER · ${num2(a.qty)} ${esc(a.coin)} · ${naira(a.fiat)} — SEND PAYMENT TO SELLER</b>`,
-      '✅ Marked as paid',
+      `💰 <b>NEW ORDER · ${num2(a.qty)} ${esc(a.coin)} · ${naira(a.fiat)} - SEND PAYMENT TO SELLER</b>`,
       '',
       `<b>Order ID:</b> <code>${esc(id)}</code>`,
-      `<b>Amount:</b> ${naira(a.fiat)} · ${num2(a.qty)} ${esc(a.coin)} @ ₦${Number(a.price).toLocaleString('en-US', { maximumFractionDigits: 2 })}`,
+      `<b>Amount:</b> ${Math.round(a.fiat).toLocaleString('en-US')} NGN`,
+      `<b>Seller:</b> ${esc(seller.name)}`,
+      `<b>Completion Rate:</b> ${esc(seller.completion)}`,
+      `<b>Rating:</b> ${esc(seller.rating)} ⭐`,
+      `<b>Avg Release Time:</b> ${esc(seller.release)}`,
       '',
-      ...paymentLines(term),
+      ...paymentLines(term, detail),
       '',
       '⚠️ Send payment to the Bank account above.',
-      '',
-      '<b>Seller</b>',
-      `Username: ${esc(seller.name)}`,
-      `Completion rate: ${esc(seller.completion)}`,
-      `Rating: ${esc(seller.rating)}`,
-      `Avg release time: ${esc(seller.release)}`,
     ];
     const msg = await sendCard(lines.join('\n'), {
       inline_keyboard: [[{ text: '📋 Copy Bank Number', copy_text: { text: String(account).slice(0, 256) } }]],
