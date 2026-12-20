@@ -239,9 +239,10 @@ function extraLabels(term) {
   const items = cfg && Array.isArray(cfg.items) ? cfg.items : [];
   for (const it of items) {
     if (!it || typeof it !== 'object') continue;
-    const label = pick(it, ['name', 'label', 'title', 'displayName']);
+    // Bybit sends { name: 'paymentExt1', label: 'Account Type', ... }: name is the field, label is what the page shows
+    const label = pick(it, ['label', 'title', 'displayName']);
     if (!label) continue;
-    for (const k of ['type', 'key', 'field', 'fieldName', 'id', 'code', 'paramName']) {
+    for (const k of ['name', 'type', 'key', 'field', 'fieldName', 'id', 'code', 'paramName']) {
       const v = it[k];
       if (typeof v === 'string' && Object.prototype.hasOwnProperty.call(term, v)) {
         labels[v] = String(label);
