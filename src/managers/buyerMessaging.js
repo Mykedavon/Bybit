@@ -5,15 +5,9 @@
 //
 // What happens when a new sell order is detected:
 //
-//   Below SELL_BIG_ORDER_NGN (default ₦50,000)
-//     wait 25s -> send "online + account" message.
-//     If the buyer asks hello / are you there / active / online before that,
-//     the message goes out immediately.
-//
-//   ₦50,000 and above
-//     3 Kuda warnings right away, 5s apart -> wait 25s -> send "online + account".
-//     If the buyer asks hello / active / online at any point, the 3 Kuda warnings
-//     are finished first, then the online message goes out immediately.
+//   Every order: wait 25s -> send "online + account" message.
+//   If the buyer asks hello / are you there / active / online before that,
+//   the message goes out immediately. (The old Kuda warnings are gone.)
 //
 //   Feedback message: only after the buyer confirms payment ("ok", "paying now",
 //   "alright", ...) in a message sent AFTER our online message.
@@ -22,6 +16,7 @@
 // holds up the others or the repricing cycle.
 
 const { p2pPost } = require('../bybit/p2pRaw');
+const { bankName } = require('../textFix'); // Nomba -> Opay in every message text
 
 const mode = () => {
   const v = String(process.env.BUYER_MESSAGING || 'on').trim().toLowerCase();
@@ -40,25 +35,16 @@ const envStr = (name, fallback) => {
 };
 
 // ── Texts (all editable in the env) ──────────────────────
-const KUDA_DEFAULTS = [
-  'I do not accept payment from Kuda.',
-  'Do not pay me with Kuda.',
-  'I will not release if you pay with Kuda.',
-];
-const kudaMsgs = () =>
-  [1, 2, 3].map((n, i) => envStr(`KUDA_MSG_${n}`, KUDA_DEFAULTS[i])).filter(Boolean);
-const onlineMsg = () => envStr('SELL_ONLINE_MSG', "I'm online, please proceed to payment");
+const onlineMsg = () => bankName(envStr('SELL_ONLINE_MSG', "I'm online, please proceed to payment"));
 // The account details text. Falls back to the old BUYER_MSG_2 so nothing is lost.
-const accountMsg = () => envStr('SELL_ACCOUNT_MSG', envStr('BUYER_MSG_2', ''));
+const accountMsg = () => bankName(envStr('SELL_ACCOUNT_MSG', envStr('BUYER_MSG_2', '')));
 const onlineFull = () => {
   const acc = accountMsg();
   return acc ? `${onlineMsg()}\n${acc}` : onlineMsg();
 };
-const feedbackMsg = () => envStr('FEEDBACK_MSG', '');
+const feedbackMsg = () => bankName(envStr('FEEDBACK_MSG', ''));
 
 // ── Timings (seconds) ────────────────────────────────────
-const bigOrderNgn = () => envNum('SELL_BIG_ORDER_NGN', 50000);
-const kudaGapMs = () => envNum('KUDA_GAP_SECONDS', 5) * 1000;
 const onlineDelayMs = () => envNum('ONLINE_DELAY_SECONDS', 25) * 1000;
 const watchMs = () => Math.max(0.2, envNum('CHAT_WATCH_SECONDS', 3)) * 1000;
 // If the order has not been seen waiting-for-payment for this long, it was paid/cancelled
@@ -185,8 +171,9 @@ async function readMessages(order) {
 }
 
 // Returns true if actually sent, false in dry mode
-async function sendText(order, text, tag) {
+async function sendText(order, rawText, tag) {
   const id = String(order.id);
+  const text = bankName(rawText);
 
   if (mode() === 'dry') {
     const key = `${id}:${tag}`;
@@ -211,7 +198,7 @@ async function sendText(order, text, tag) {
 
 // Messages we sent ourselves (so they are never mistaken for the buyer's words)
 function ownTexts() {
-  return new Set([...kudaMsgs(), onlineFull(), onlineMsg(), feedbackMsg()].filter(Boolean));
+  return new Set([onlineFull(), onlineMsg(), feedbackMsg()].filter(Boolean));
 }
 
 function isOwn(content) {
@@ -287,11 +274,8 @@ async function waitWatching(order, totalMs, stopOnAsk) {
 async function runFlow(order) {
   const id = String(order.id);
   const fiat = orderFiat(order);
-  const big = fiat >= bigOrderNgn();
-  const kuda = kudaMsgs();
 
   // Restart safety: see what is already in this order's chat
-  let kudaDone = 0;
   try {
     const history = await readMessages(order);
     const session = await getSession(order);
@@ -303,30 +287,13 @@ async function runFlow(order) {
       console.log(`[buyerMsg] order ${id}: online message already in the chat — nothing to send`);
       return;
     }
-    kudaDone = big ? kuda.filter((k) => ours.some((m) => m.content.trim() === k)).length : 0;
   } catch (err) {
     console.log(`[buyerMsg] order ${id}: could not read the chat before starting (${err.message}) — continuing`);
   }
 
   console.log(
-    `[buyerMsg] order ${id} (${naira(fiat)}): ` +
-      (big
-        ? `${naira(bigOrderNgn())} or more → ${kuda.length} Kuda warnings ${kudaGapMs() / 1000}s apart, then the online message after ${onlineDelayMs() / 1000}s`
-        : `under ${naira(bigOrderNgn())} → online message after ${onlineDelayMs() / 1000}s`) +
-      ' (sooner if the buyer asks)'
+    `[buyerMsg] order ${id} (${naira(fiat)}): online message after ${onlineDelayMs() / 1000}s (sooner if the buyer asks)`
   );
-
-  // 1. Kuda warnings (big orders only)
-  if (big) {
-    for (let i = kudaDone; i < kuda.length; i++) {
-      if (!stillOpen(id)) return abandoned(id);
-      await sendText(order, kuda[i], `kuda${i + 1}`);
-      console.log(`[buyerMsg] order ${id}: Kuda warning ${i + 1}/${kuda.length} sent`);
-      if (i < kuda.length - 1) {
-        if ((await waitWatching(order, kudaGapMs(), false)) === 'gone') return abandoned(id);
-      }
-    }
-  }
 
   // 2. Online message: right away if the buyer asked, otherwise after the delay
   let why;
@@ -399,7 +366,7 @@ async function sendInitialMessages(order) {
 }
 
 // Feedback message: only after the buyer confirms payment, in a message that came
-// AFTER our online message (an "ok" to the Kuda warnings does not count).
+// AFTER our online message.
 async function checkBuyerReply(order) {
   const id = String(order.id);
   if (!initialDone.has(id)) return { skipped: 'not_messaged_yet' };
@@ -452,7 +419,7 @@ async function sendChatText(order, text, tag) {
 
 async function chatHasText(order, text) {
   const messages = await readMessages(order);
-  const t = String(text).trim();
+  const t = bankName(text).trim();
   return messages.some((m) => m.content.trim() === t);
 }
 

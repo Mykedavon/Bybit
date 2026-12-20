@@ -1,0 +1,422 @@
+// src/managers/orderAlerts.js
+// Telegram order cards for both sides of the trade.
+//
+// BUY order (you are the buyer, you pay the seller) — when a new order is detected:
+//   1. wait 5 seconds
+//   2. read the seller's payment details (account number) and the seller's info
+//   3. mark the order as PAID first
+//        ok     -> send the Telegram card (amount/qty heading, order details, seller info,
+//                  "Account Number" button that copies the number)
+//        failed -> NO normal card; send "Couldn't mark as paid" with warning emojis
+//
+// SELL order (you are the seller, the buyer pays you) — when a new order is detected:
+//   1. wait 5 seconds
+//   2. read the buyer's info and the order info
+//   3. send the Telegram card (amount/qty heading, order details, buyer info)
+//   4. "Release Coin" button: tapping it releases the coin
+//
+// Both: when the order is no longer active (completed / cancelled / gone), its Telegram
+// message is deleted from the channel.
+//
+// Buy orders are watched from the existing 5-second buy watcher (buyOrderMessaging), so
+// there is no extra Bybit call for them. Sell orders have their own 10-second poll.
+// ORDER_ALERTS=off turns all of this off.
+
+const { p2pPost, scheduleP2P } = require('../bybit/p2pRaw');
+const { client } = require('../bybit/client');
+const config = require('../config');
+const coins = require('../coins');
+const telegram = require('../telegram/bot');
+const messaging = require('./buyerMessaging');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const envNum = (name, fallback) => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const v = Number(raw);
+  return Number.isFinite(v) && v >= 0 ? v : fallback;
+};
+
+const enabled = () => String(process.env.ORDER_ALERTS || 'on').trim().toLowerCase() !== 'off';
+const waitMs = () => envNum('ORDER_ALERT_WAIT_SECONDS', 5) * 1000;
+const sellPollMs = () => Math.max(3, envNum('SELL_ALERT_POLL_SECONDS', 10)) * 1000;
+
+// Bybit order status: 10 waiting for payment, 20 paid / waiting for release, 30 appeal,
+// 40 cancelled, 50 completed
+const ACTIVE = new Set(['10', '20', '30']);
+
+// orderId -> { phase: 'waiting' | 'sent' | 'failed', msgId }
+const buyState = new Map();
+const sellState = new Map();
+const releasing = new Set();
+const loggedKeys = new Set();
+
+// ── Small helpers ─────────────────────────────────────────
+const esc = (s) => String(s === undefined || s === null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const naira = (n) => `₦${Math.round(Number(n) || 0).toLocaleString('en-US')}`;
+const num2 = (n) => Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 });
+
+function pick(obj, keys) {
+  if (!obj) return null;
+  for (const k of keys) {
+    const v = obj[k];
+    if (v !== undefined && v !== null && v !== '') return v;
+  }
+  return null;
+}
+
+function fmtPct(v) {
+  if (v === null || v === undefined) return null;
+  const raw = String(v);
+  let n = parseFloat(raw.replace('%', ''));
+  if (!Number.isFinite(n)) return null;
+  if (n <= 1 && !raw.includes('%')) n *= 100;
+  return `${Number.isInteger(n) ? n : n.toFixed(1)}%`;
+}
+
+function logKeysOnce(label, obj) {
+  if (loggedKeys.has(label)) return;
+  loggedKeys.add(label);
+  console.log(`[orderAlerts] ${label} fields: ${Object.keys(obj || {}).join(', ') || '(none)'}`);
+}
+
+async function withRetry(label, fn, attempts = 3) {
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const limited = err.code === 10006 || String(err.message || '').includes('10006');
+      if (!limited || i === attempts) throw err;
+      await sleep(2000 * i);
+    }
+  }
+}
+
+const orderInfo = (id) => p2pPost('/v5/p2p/order/info', { orderId: String(id) });
+
+// Amount and quantity for the card heading
+function amounts(order, detail) {
+  const src = { ...order, ...(detail || {}) };
+  const price = Number(src.price) || 0;
+  const fiat = messaging.orderFiat(src);
+  let qty = Number(src.notifyTokenQuantity);
+  if (!Number.isFinite(qty) || qty <= 0) qty = price > 0 && fiat > 0 ? fiat / price : 0;
+  return { price, fiat, qty, coin: src.tokenId || coins.active() };
+}
+
+// Completion rate, rating, average release time and username of the other side.
+// Never throws: missing info shows as n/a and must not stop the order.
+async function counterpartyInfo(order, detail) {
+  const uid = pick(detail, ['targetUserId']) || pick(order, ['targetUserId']);
+  let info = {};
+  if (uid) {
+    try {
+      info = (await withRetry('counterparty info', () =>
+        p2pPost('/v5/p2p/user/order/personal/info', { originalUid: String(uid), orderId: String(order.id) })
+      )) || {};
+      logKeysOnce('counterparty info', info);
+    } catch (err) {
+      console.log(`[orderAlerts] order ${order.id}: could not read the counterparty info (${err.message})`);
+    }
+  }
+  const completion = fmtPct(
+    pick(info, ['recentRate', 'completeRateThirtyDays', 'thirtyDaysCompleteRate', 'completeRate', 'completionRate', 'finishRate', 'recentExecuteRate'])
+  );
+  const positive = fmtPct(pick(info, ['goodAppraiseRate', 'positiveRate']));
+  const good = pick(info, ['goodAppraiseCount', 'goodAppraise']);
+  const bad = pick(info, ['badAppraiseCount', 'badAppraise']);
+  let rating = positive;
+  if (rating && (good !== null || bad !== null)) rating += ` (👍 ${good ?? 0} / 👎 ${bad ?? 0})`;
+  const rel = pick(info, ['averageReleaseTime', 'avgReleaseTime']);
+  return {
+    name: pick(info, ['nickName', 'nickname']) || pick(detail, ['targetNickName']) || pick(order, ['targetNickName']) || 'n/a',
+    completion: completion || 'n/a',
+    rating: rating || 'n/a',
+    release: rel !== null ? `${rel} min` : 'n/a',
+  };
+}
+
+// The seller's payment method to pay and mark as paid
+function chooseTerm(detail) {
+  const confirmed = detail.confirmedPayTerm;
+  if (confirmed && confirmed.id !== undefined && confirmed.id !== null && confirmed.id !== '' && Number(confirmed.id) !== 0) {
+    return confirmed;
+  }
+  const list = Array.isArray(detail.paymentTermList) ? detail.paymentTermList : [];
+  return list.find((t) => t && t.accountNo) || list[0] || null;
+}
+
+async function sendCard(text, replyMarkup) {
+  const options = { parse_mode: 'HTML', disable_web_page_preview: true };
+  if (replyMarkup) options.reply_markup = replyMarkup;
+  for (let i = 1; i <= 3; i++) {
+    const msg = await telegram.send(config.telegram.chatId, text, options);
+    if (msg) return msg;
+    await sleep(2000);
+  }
+  return null;
+}
+
+async function dropCard(map, id) {
+  const st = map.get(id);
+  map.delete(id);
+  if (st && st.msgId) {
+    await telegram.deleteMessage(config.telegram.chatId, st.msgId);
+    console.log(`[orderAlerts] order ${id}: no longer active — Telegram message deleted`);
+  }
+}
+
+// ── BUY: mark paid first, then the card ───────────────────
+async function runBuy(order) {
+  const id = String(order.id);
+  const st = buyState.get(id);
+  try {
+    await sleep(waitMs());
+
+    const detail = await withRetry('order info', () => orderInfo(id));
+    if (detail && detail.status !== undefined && String(detail.status) !== '10') {
+      console.log(`[orderAlerts] buy order ${id}: status is now ${detail.status} (not waiting for payment) — nothing to do`);
+      st.phase = 'failed';
+      return;
+    }
+    const a = amounts(order, detail);
+
+    const term = chooseTerm(detail);
+    if (!term) throw new Error('no payment details from the seller on this order');
+    const account = pick(term, ['accountNo', 'accountNumber', 'mobile']);
+    if (!account) throw new Error('the seller has no account number on this order');
+    if (term.paymentType === undefined || term.paymentType === null || term.id === undefined || term.id === null) {
+      throw new Error('the payment method has no id/type to mark paid with');
+    }
+
+    const seller = await counterpartyInfo(order, detail);
+
+    if (config.dryRun) {
+      console.log(`[orderAlerts] DRY_RUN — would mark buy order ${id} as paid (${naira(a.fiat)}) and send the card`);
+      st.phase = 'failed';
+      return;
+    }
+
+    // Mark as paid FIRST. If this fails, no normal message goes out.
+    await withRetry('mark paid', () =>
+      p2pPost('/v5/p2p/order/pay', {
+        orderId: id,
+        paymentType: String(term.paymentType),
+        paymentId: String(term.id),
+      })
+    );
+    console.log(`[orderAlerts] buy order ${id}: marked as paid`);
+
+    const lines = [
+      `🟢 <b>BUY ORDER · ${num2(a.qty)} ${esc(a.coin)} · ${naira(a.fiat)}</b>`,
+      '✅ Marked as paid',
+      '',
+      '<b>Order</b>',
+      `ID: <code>${esc(id)}</code>`,
+      `Price: ₦${Number(a.price).toLocaleString('en-US', { maximumFractionDigits: 2 })}`,
+      `Amount: ${naira(a.fiat)} (${num2(a.qty)} ${esc(a.coin)})`,
+      `Bank: ${esc(pick(term, ['bankName', 'paymentName']) || 'n/a')}`,
+      `Account name: ${esc(pick(term, ['realName']) || 'n/a')}`,
+      `Account number: <code>${esc(account)}</code>`,
+      '',
+      '<b>Seller</b>',
+      `Username: ${esc(seller.name)}`,
+      `Completion rate: ${esc(seller.completion)}`,
+      `Rating: ${esc(seller.rating)}`,
+      `Avg release time: ${esc(seller.release)}`,
+    ];
+    const msg = await sendCard(lines.join('\n'), {
+      inline_keyboard: [[{ text: 'Account Number', copy_text: { text: String(account).slice(0, 256) } }]],
+    });
+    st.phase = 'sent';
+    if (msg) st.msgId = msg.message_id;
+    else console.error(`[orderAlerts] buy order ${id} IS marked as paid but the Telegram message could not be sent`);
+  } catch (err) {
+    st.phase = 'failed';
+    console.error(`[orderAlerts] buy order ${id}: could not mark as paid — ${err.message}`);
+    let heading = '';
+    try {
+      const a = amounts(order, null);
+      heading = `${num2(a.qty)} ${a.coin} · ${naira(a.fiat)}`;
+    } catch (_) {}
+    await sendCard(
+      `⚠️⚠️ <b>Couldn't mark as paid</b> ⚠️⚠️\n` +
+        `Order <code>${esc(id)}</code>${heading ? ' · ' + esc(heading) : ''}\n` +
+        `Reason: ${esc(err.message)}\n` +
+        `Open the order on Bybit and handle it manually.`
+    );
+  }
+}
+
+// Called by the buy watcher with the latest buy orders (every 5 seconds)
+function onBuyOrders(items) {
+  if (!enabled()) return;
+  const supported = coins.supported();
+  const byId = new Map();
+  for (const o of items) byId.set(String(o.id), o);
+
+  for (const o of items) {
+    if (!supported.includes(o.tokenId)) continue;
+    const id = String(o.id);
+    if (String(o.status ?? '') === '10' && !buyState.has(id)) {
+      buyState.set(id, { phase: 'waiting', msgId: null });
+      console.log(`[orderAlerts] buy order ${id} detected — marking paid in ${waitMs() / 1000}s`);
+      runBuy(o).catch((err) => console.error('[orderAlerts] buy flow error:', err.message));
+    }
+  }
+
+  for (const [id, st] of [...buyState.entries()]) {
+    if (st.phase === 'waiting') continue;
+    const o = byId.get(id);
+    if (o && ACTIVE.has(String(o.status ?? ''))) continue;
+    // Not in the latest list, or finished: delete the message
+    if (!o) {
+      // an order missing from the list may just be older than the page: check it directly
+      orderInfo(id)
+        .then((d) => {
+          if (d && d.status !== undefined && ACTIVE.has(String(d.status))) return;
+          return dropCard(buyState, id);
+        })
+        .catch(() => {});
+    } else {
+      dropCard(buyState, id).catch(() => {});
+    }
+  }
+}
+
+// ── SELL: card with a Release Coin button ─────────────────
+async function runSell(order) {
+  const id = String(order.id);
+  const st = sellState.get(id);
+  try {
+    await sleep(waitMs());
+
+    const detail = await withRetry('order info', () => orderInfo(id));
+    if (detail && detail.status !== undefined && !['10', '20'].includes(String(detail.status))) {
+      console.log(`[orderAlerts] sell order ${id}: status is now ${detail.status} — no card needed`);
+      sellState.delete(id);
+      return;
+    }
+    const a = amounts(order, detail);
+    const buyer = await counterpartyInfo(order, detail);
+    const status = String((detail && detail.status) ?? order.status ?? '');
+
+    const lines = [
+      `🔴 <b>SELL ORDER · ${num2(a.qty)} ${esc(a.coin)} · ${naira(a.fiat)}</b>`,
+      '',
+      '<b>Order</b>',
+      `ID: <code>${esc(id)}</code>`,
+      `Price: ₦${Number(a.price).toLocaleString('en-US', { maximumFractionDigits: 2 })}`,
+      `Amount: ${naira(a.fiat)} (${num2(a.qty)} ${esc(a.coin)})`,
+      `Status: ${status === '20' ? 'buyer marked it paid' : 'waiting for the buyer to pay'}`,
+      '',
+      '<b>Buyer</b>',
+      `Username: ${esc(buyer.name)}`,
+      `Completion rate: ${esc(buyer.completion)}`,
+      `Rating: ${esc(buyer.rating)}`,
+      `Avg release time: ${esc(buyer.release)}`,
+    ];
+    const msg = await sendCard(lines.join('\n'), {
+      inline_keyboard: [[{ text: 'Release Coin', callback_data: `release:${id}` }]],
+    });
+    st.phase = 'sent';
+    if (msg) st.msgId = msg.message_id;
+  } catch (err) {
+    console.error(`[orderAlerts] sell order ${id}: card failed — ${err.message}`);
+    sellState.delete(id); // try again on the next poll
+  }
+}
+
+async function pollSell() {
+  if (!enabled() || pollSell.running) return;
+  pollSell.running = true;
+  try {
+    const res = await withRetry('getMyOrders(sell)', () =>
+      scheduleP2P(() => client.getMyOrders({ side: '1', page: '1', size: '20' }))
+    );
+    const code = res && (res.ret_code ?? res.retCode);
+    if (code !== undefined && code !== 0) throw new Error(`${res.ret_msg ?? res.retMsg ?? 'error'} (ErrCode: ${code})`);
+    const items = (res.result || res).items || [];
+    const supported = coins.supported();
+    const byId = new Map();
+    for (const o of items) byId.set(String(o.id), o);
+
+    for (const o of items) {
+      if (!supported.includes(o.tokenId)) continue;
+      const id = String(o.id);
+      const status = String(o.status ?? '');
+      if ((status === '10' || status === '20') && !sellState.has(id)) {
+        sellState.set(id, { phase: 'waiting', msgId: null });
+        console.log(`[orderAlerts] sell order ${id} detected — card in ${waitMs() / 1000}s`);
+        runSell(o).catch((err) => console.error('[orderAlerts] sell flow error:', err.message));
+      }
+    }
+
+    for (const [id, st] of [...sellState.entries()]) {
+      if (st.phase === 'waiting') continue;
+      const o = byId.get(id);
+      if (o && ACTIVE.has(String(o.status ?? ''))) continue;
+      if (!o) {
+        try {
+          const d = await orderInfo(id);
+          if (d && d.status !== undefined && ACTIVE.has(String(d.status))) continue;
+        } catch (_) {
+          continue; // could not check: keep the message
+        }
+      }
+      await dropCard(sellState, id);
+    }
+  } catch (err) {
+    console.log('[orderAlerts] sell poll error:', err.message);
+  } finally {
+    pollSell.running = false;
+  }
+}
+
+// Release Coin button
+async function releaseOrder(orderId) {
+  const id = String(orderId);
+  if (releasing.has(id)) return { ok: false, message: 'Release already in progress' };
+  releasing.add(id);
+  try {
+    const d = await withRetry('order info', () => orderInfo(id));
+    if (d && d.side !== undefined && String(d.side) !== '1') {
+      return { ok: false, message: 'This is not a sell order — nothing released' };
+    }
+    const status = Number(d && d.status);
+    if (status === 50) return { ok: true, message: 'Already released ✅' };
+    if (status === 10) return { ok: false, message: 'The buyer has not marked it paid yet' };
+    if (status !== 20) return { ok: false, message: `Order status ${status} — cannot release` };
+    if (config.dryRun) return { ok: false, message: 'DRY_RUN — nothing released' };
+
+    await withRetry('release', () => p2pPost('/v5/p2p/order/finish', { orderId: id }));
+    console.log(`[orderAlerts] sell order ${id}: coin released from Telegram`);
+    return { ok: true, message: 'Coin released ✅' };
+  } catch (err) {
+    console.error(`[orderAlerts] sell order ${id}: release failed — ${err.message}`);
+    return { ok: false, message: `Release failed: ${err.message}` };
+  } finally {
+    releasing.delete(id);
+  }
+}
+
+let timer = null;
+function start() {
+  if (timer) return;
+  if (!enabled()) {
+    console.log('[orderAlerts] order cards are off (ORDER_ALERTS=off)');
+    return;
+  }
+  console.log(`[orderAlerts] order cards on: sell poll every ${sellPollMs() / 1000}s, buy orders via the buy watcher, card after ${waitMs() / 1000}s`);
+  pollSell().catch(() => {});
+  timer = setInterval(() => pollSell().catch(() => {}), sellPollMs());
+}
+
+function stop() {
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+  }
+}
+
+module.exports = { start, stop, onBuyOrders, pollSell, releaseOrder };

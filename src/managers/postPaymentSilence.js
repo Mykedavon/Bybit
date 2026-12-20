@@ -4,7 +4,7 @@
 // - The countdown starts when the bot first sees the order as "paid, waiting for release".
 // - After POST_PAY_SILENCE_MINUTES (default 10) still unreleased, it sends 3 chat messages:
 //     1. "Hello, I tried to release your coin but I could not. I'm sorry."
-//     2. "Is it that you paid a third party, or you did not pay at all, or you paid with Kuda?"
+//     2. "Is it that you paid a third party, or you did not pay at all?"
 //     3. "Here is my phone number: <PHONE_NUMBER>. Call me to attend to you manually."
 // - Then it stops. No reminders after that.
 // - PHONE_NUMBER lives in the env (editable). Message texts can be changed with
@@ -37,7 +37,7 @@ function messages() {
   const p = phone();
   const list = [
     envStr('POST_PAY_MSG_1', "Hello, I tried to release your coin but I could not. I'm sorry."),
-    envStr('POST_PAY_MSG_2', 'Is it that you paid a third party, or you did not pay at all, or you paid with Kuda?'),
+    envStr('POST_PAY_MSG_2', 'Is it that you paid a third party, or you did not pay at all?'),
   ];
   if (p) {
     list.push(

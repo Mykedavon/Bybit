@@ -243,6 +243,13 @@ async function pollBuyOrders() {
     const items = result.items || [];
     const activeIds = new Set();
 
+    // Order cards (mark paid + Telegram) ride on this same list: no extra Bybit call
+    try {
+      require('./orderAlerts').onBuyOrders(items);
+    } catch (err) {
+      console.error('[orderAlerts] buy hook error:', err.message);
+    }
+
     for (const order of items) {
       const id = String(order.id);
       const status = String(order.status ?? '');

@@ -58,6 +58,35 @@ async function send(chatId, text, options = {}, deleteAfterMs = 0) {
   }
 }
 
+// Never throws: deletes one message (used when an order is no longer active)
+async function deleteMessage(chatId, messageId) {
+  try {
+    await bot.telegram.deleteMessage(chatId, messageId);
+    return true;
+  } catch (err) {
+    console.error('[telegram] delete failed:', err.message);
+    return false;
+  }
+}
+
+// ── Release Coin button (on the sell order cards) ─────────
+bot.action(/^release:(.+)$/, async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  const orderId = ctx.match[1];
+  let r;
+  try {
+    r = await require('../managers/orderAlerts').releaseOrder(orderId);
+  } catch (err) {
+    r = { ok: false, message: err.message };
+  }
+  try {
+    await ctx.answerCbQuery(String(r.message).slice(0, 190), { show_alert: !r.ok });
+  } catch (_) {}
+  if (r.ok) {
+    try { await ctx.editMessageReplyMarkup(undefined); } catch (_) {}
+  }
+});
+
 // ── Follow state (kept in SQLite, so it survives a restart) ──
 // Follow ON  = Ad 2 prices itself ₦0.01 under the ad of ONE named seller.
 // Follow OFF = Ad 2 uses the normal rules (the username stays saved).
@@ -428,6 +457,7 @@ module.exports = {
   isSellPriceManual,
   isBuyManual,
   send,
+  deleteMessage,
   sendPanel,
   sendProfitFloorWarning,
   clearProfitFloorWarning,

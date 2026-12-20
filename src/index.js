@@ -339,6 +339,9 @@ async function main() {
   startAutoBuyScheduler();
   startBuyOrderMessaging();
 
+  // 4b2. Telegram order cards (buy: mark paid then card; sell: card with Release Coin)
+  require('./managers/orderAlerts').start();
+
   // 4c. Post-payment silence: 3 chat messages if a paid order is not released in time
   postPaymentSilence.start();
 
