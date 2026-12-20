@@ -146,6 +146,54 @@ function chooseTerm(detail) {
   return list.find((t) => t && t.accountNo) || list[0] || null;
 }
 
+// Every detail of the seller's payment method, in the order of the card template.
+// Known fields get their own label and icon; any other filled-in field Bybit returns
+// (branch, mobile, CLABE, notes, extra fields ...) is listed too.
+const TERM_SHOWN = [
+  ['bankName', '🏦', 'Bank Name'],
+  ['branchName', '🏢', 'Branch'],
+  ['accountNo', '🔢', 'Bank Number'],
+  ['realName', '👤', 'Account Name'],
+  ['firstName', '👤', 'First Name'],
+  ['lastName', '👤', 'Last Name'],
+  ['secondLastName', '👤', 'Second Last Name'],
+  ['businessName', '💼', 'Business Name'],
+  ['mobile', '📱', 'Mobile'],
+  ['clabe', '🔢', 'CLABE'],
+  ['debitCardNumber', '💳', 'Debit Card Number'],
+  ['concept', '📝', 'Concept'],
+  ['payMessage', '📝', 'Note'],
+];
+const TERM_SKIP = new Set([
+  'id', 'paymentType', 'visible', 'online', 'qrcode', 'paymentTemplateVersion', 'paymentConfigVo',
+  'paymentName', 'paymentTypeName', 'paymentMethodName', 'itemId', 'accountId', 'userId',
+]);
+const PAYMENT_TYPE_NAMES = { 14: 'Bank Transfer' };
+
+const humanize = (k) =>
+  String(k).replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/^./, (c) => c.toUpperCase());
+const scalar = (v) => v !== undefined && v !== null && v !== '' && typeof v !== 'object' && typeof v !== 'boolean';
+
+function paymentLines(term) {
+  const method =
+    pick(term, ['paymentName', 'paymentTypeName', 'paymentMethodName']) ||
+    PAYMENT_TYPE_NAMES[Number(term.paymentType)] ||
+    'Bank Transfer';
+  const lines = [`📌 <b>Payment Method:</b> 🏦 ${esc(method)}`];
+  const used = new Set();
+  for (const [key, icon, label] of TERM_SHOWN) {
+    used.add(key);
+    if (!scalar(term[key])) continue;
+    const value = key === 'accountNo' ? `<code>${esc(term[key])}</code>` : esc(term[key]);
+    lines.push(`${icon} <b>${label}:</b> ${value}`);
+  }
+  for (const key of Object.keys(term)) {
+    if (used.has(key) || TERM_SKIP.has(key) || !scalar(term[key])) continue;
+    lines.push(`▫️ <b>${esc(humanize(key))}:</b> ${esc(term[key])}`);
+  }
+  return lines;
+}
+
 async function sendCard(text, replyMarkup) {
   const options = { parse_mode: 'HTML', disable_web_page_preview: true };
   if (replyMarkup) options.reply_markup = replyMarkup;
@@ -208,16 +256,15 @@ async function runBuy(order) {
     console.log(`[orderAlerts] buy order ${id}: marked as paid`);
 
     const lines = [
-      `🟢 <b>BUY ORDER · ${num2(a.qty)} ${esc(a.coin)} · ${naira(a.fiat)}</b>`,
+      `💰 <b>NEW ORDER · ${num2(a.qty)} ${esc(a.coin)} · ${naira(a.fiat)} — SEND PAYMENT TO SELLER</b>`,
       '✅ Marked as paid',
       '',
-      '<b>Order</b>',
-      `ID: <code>${esc(id)}</code>`,
-      `Price: ₦${Number(a.price).toLocaleString('en-US', { maximumFractionDigits: 2 })}`,
-      `Amount: ${naira(a.fiat)} (${num2(a.qty)} ${esc(a.coin)})`,
-      `Bank: ${esc(pick(term, ['bankName', 'paymentName']) || 'n/a')}`,
-      `Account name: ${esc(pick(term, ['realName']) || 'n/a')}`,
-      `Account number: <code>${esc(account)}</code>`,
+      `<b>Order ID:</b> <code>${esc(id)}</code>`,
+      `<b>Amount:</b> ${naira(a.fiat)} · ${num2(a.qty)} ${esc(a.coin)} @ ₦${Number(a.price).toLocaleString('en-US', { maximumFractionDigits: 2 })}`,
+      '',
+      ...paymentLines(term),
+      '',
+      '⚠️ Send payment to the Bank account above.',
       '',
       '<b>Seller</b>',
       `Username: ${esc(seller.name)}`,
@@ -226,7 +273,7 @@ async function runBuy(order) {
       `Avg release time: ${esc(seller.release)}`,
     ];
     const msg = await sendCard(lines.join('\n'), {
-      inline_keyboard: [[{ text: 'Account Number', copy_text: { text: String(account).slice(0, 256) } }]],
+      inline_keyboard: [[{ text: '📋 Copy Bank Number', copy_text: { text: String(account).slice(0, 256) } }]],
     });
     st.phase = 'sent';
     if (msg) st.msgId = msg.message_id;
