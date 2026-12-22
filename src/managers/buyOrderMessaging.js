@@ -192,6 +192,12 @@ async function processPendingReleaseOrder(order) {
     console.log(`[buyMsg] buy order ${id} detected as pending coin release`);
   }
 
+  // Auto pay has not confirmed the money yet: do not ask the seller to release
+  if (require('./autoPay').isUnpaid(id)) {
+    state.detectedAt = now;
+    return;
+  }
+
   // Step 1: Send the 2 immediate review messages once
   if (!initialSent.has(id)) {
     await sendImmediateReviewMessages(order);

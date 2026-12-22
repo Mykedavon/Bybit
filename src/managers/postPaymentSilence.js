@@ -14,6 +14,7 @@
 
 const { client } = require('../bybit/client');
 const config = require('../config');
+const { scheduleP2P } = require('../bybit/p2pRaw');
 const db = require('../db');
 const messaging = require('./buyerMessaging');
 
@@ -105,12 +106,14 @@ async function poll() {
   polling = true;
 
   try {
-    const raw = await client.getMyOrders({
-      side: '1', // 1 = sell orders
-      status: '20', // 20 = buyer paid, waiting for you to release
-      page: '1',
-      size: '30',
-    });
+    const raw = await scheduleP2P(() =>
+      client.getMyOrders({
+        side: '1', // 1 = sell orders
+        status: '20', // 20 = buyer paid, waiting for you to release
+        page: '1',
+        size: '30',
+      })
+    );
     const code = raw && (raw.ret_code ?? raw.retCode);
     if (code !== undefined && code !== 0) {
       throw new Error(`${raw.ret_msg ?? raw.retMsg ?? 'error'} (ErrCode: ${code})`);

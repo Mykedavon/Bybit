@@ -184,12 +184,9 @@ async function pollOrders() {
   orderPollRunning = true;
 
   try {
-    const raw = await require('./bybit/client').client.getMyOrders({
-      side: '1',
-      status: '10',
-      page: '1',
-      size: '20',
-    });
+    const raw = await require('./bybit/p2pRaw').scheduleP2P(() =>
+      require('./bybit/client').client.getMyOrders({ side: '1', status: '10', page: '1', size: '20' })
+    );
     const code = raw.ret_code ?? raw.retCode;
     if (code !== undefined && code !== 0) {
       throw new Error(`getMyOrders failed: ${code} ${raw.ret_msg ?? raw.retMsg ?? ''}`);

@@ -2,7 +2,7 @@
 // Pays the seller of a BUY order from your Nomba wallet.
 //
 // AUTO_PAY=on            turns it on (anything else: off, the bot behaves as before)
-// AUTO_PAY_MAX_NGN       REQUIRED: biggest single order the bot may pay
+// AUTO_PAY_MAX_NGN       biggest single order the bot may pay (default 1000000)
 // AUTO_PAY_DAILY_MAX_NGN optional: total per day (counted in memory, resets on restart)
 //
 // pay() returns one of:
@@ -15,13 +15,23 @@
 const nomba = require('../nomba/client');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const STARTED_AT = Date.now();
 const num = (key, fallback) => {
   const n = Number(process.env[key]);
   return process.env[key] !== undefined && process.env[key] !== '' && Number.isFinite(n) && n >= 0 ? n : fallback;
 };
 
 const enabled = () => String(process.env.AUTO_PAY || '').trim().toLowerCase() === 'on';
+
+// Orders marked as paid whose money is not confirmed: no review/release messages for these
+const unpaid = new Set();
+const isUnpaid = (orderId) => unpaid.has(String(orderId));
+
+// True only if Nomba shows a successful transfer for this order
+async function confirmed(orderId) {
+  const ok = nomba.configured() && (await nomba.statusOf(`bybit-${orderId}`)) === 'SUCCESS';
+  if (!ok) unpaid.add(String(orderId));
+  return ok;
+}
 
 let spent = { day: '', total: 0 };
 function spentToday() {
@@ -101,8 +111,19 @@ async function waitForResult(ref, onPending) {
 
 const notSent = (reason) => ({ state: 'NOT_SENT', reason });
 
-// { orderId, detail, term, createDate } -> { state, reason, ref, amount, accountName }
-async function pay({ orderId, detail, term, createDate, dryRun, onPending }) {
+// { orderId, detail, term } -> { state, reason, ref, amount, accountName }
+async function pay(args) {
+  const id = String(args.orderId);
+  unpaid.add(id);
+  const result = await send(args);
+  if (result.state === 'PAID') unpaid.delete(id);
+  return result;
+}
+
+async function send({ orderId, detail, term, dryRun, onPending, onStep }) {
+  const step = async (name, info) => {
+    if (onStep) await Promise.resolve(onStep(name, info)).catch(() => {});
+  };
   const ref = `bybit-${orderId}`;
   const amount = Number(detail.amount);
   const done = (r) => ({ ref, amount, ...r });
@@ -120,21 +141,20 @@ async function pay({ orderId, detail, term, createDate, dryRun, onPending }) {
   }
   if (before) return done(verdict(before) || (await waitForResult(ref, onPending)));
 
-  // Orders older than this run may have been paid by hand already
-  if (!Number(createDate) || Number(createDate) < STARTED_AT) {
-    return done(notSent('this order was opened before the bot last started'));
-  }
-  const max = num('AUTO_PAY_MAX_NGN', 0);
-  if (amount > max) return done(notSent(max ? `above your ₦${max} single-order limit` : 'AUTO_PAY_MAX_NGN is not set'));
+  const max = num('AUTO_PAY_MAX_NGN', 1000000);
+  if (amount > max) return done(notSent(`above your ₦${max} single-order limit`));
 
   const accountNumber = String(term.accountNo || '').replace(/\s/g, '');
   if (!/^\d{10}$/.test(accountNumber)) return done(notSent('the account number is not 10 digits'));
 
   let bank;
   let accountName;
+  // Some sellers leave the bank name empty: then the payment method name is the bank
+  const bankName = String(term.bankName || '').trim() || (term.paymentConfigVo && term.paymentConfigVo.paymentName) || '';
+  await step('verifying');
   try {
-    bank = findBank(await nomba.banks(), term.bankName);
-    if (!bank) return done(notSent(`could not match the bank "${term.bankName || ''}" to exactly one Nomba bank`));
+    bank = findBank(await nomba.banks(), bankName);
+    if (!bank) return done(notSent(`could not match the bank "${bankName}" to exactly one Nomba bank`));
     accountName = await nomba.lookup(accountNumber, bank.code);
   } catch (err) {
     return done(notSent(err.message));
@@ -149,6 +169,7 @@ async function pay({ orderId, detail, term, createDate, dryRun, onPending }) {
   const today = spentToday();
   if (daily && today.total + amount > daily) return done(notSent(`would pass your ₦${daily} daily limit`));
   today.total += amount; // reserve before sending so two orders cannot both slip under the limit
+  await step('sending', { amount, accountName });
 
   let result = null;
   let rejected = null;
@@ -179,4 +200,4 @@ async function pay({ orderId, detail, term, createDate, dryRun, onPending }) {
   return done({ ...result, accountName });
 }
 
-module.exports = { enabled, pay, findBank, sameName };
+module.exports = { enabled, pay, confirmed, isUnpaid, findBank, sameName };

@@ -5,9 +5,10 @@
 
 const { client } = require('../bybit/client');
 const config = require('../config');
+const { scheduleP2P } = require('../bybit/p2pRaw');
 
 async function getUsdcBalances() {
-  const raw = await client.getWalletBalance('FUND');
+  const raw = await scheduleP2P(() => client.getWalletBalance('FUND'));
   const result = raw.result || raw;
 
   // Bybit returns either .balance or .list depending on version
@@ -52,11 +53,13 @@ async function getSpendableUsdc() {
 const OPEN_BUY_STATUSES = new Set(['5', '10', '20', '30', '60', '100', '110']);
 
 async function getPendingBuyIncomingUsdc() {
-  const response = await client.getMyOrders({
-    side: '0', // 0 = buy orders
-    page: '1',
-    size: '30',
-  });
+  const response = await scheduleP2P(() =>
+    client.getMyOrders({
+      side: '0', // 0 = buy orders
+      page: '1',
+      size: '30',
+    })
+  );
 
   const code = response && (response.ret_code ?? response.retCode);
   if (code !== undefined && code !== 0) {

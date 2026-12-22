@@ -298,20 +298,27 @@ async function sendCard(text, replyMarkup) {
   return null;
 }
 
-async function dropCard(map, id) {
+async function dropCard(map, id, finalStatus) {
   const st = map.get(id);
   map.delete(id);
-  if (st && st.msgId) {
-    await telegram.deleteMessage(config.telegram.chatId, st.msgId);
-    console.log(`[orderAlerts] order ${id}: no longer active — Telegram message deleted`);
+  if (!st) return;
+  const msgIds = [st.msgId, ...(st.msgIds || [])].filter(Boolean);
+  for (const msgId of msgIds) await telegram.deleteMessage(config.telegram.chatId, msgId);
+  if (msgIds.length) console.log(`[orderAlerts] order ${id}: no longer active — Telegram message deleted`);
+  if (map === buyState && st.phase === 'sent' && String(finalStatus) === '50') {
+    await sendCard(`✅ <b>ORDER COMPLETED</b>\n\nOrder ID: <code>${esc(id)}</code>`);
   }
 }
 
-// ── BUY: mark paid first, then the card ───────────────────
+// ── BUY: mark paid first, then the card, then (AUTO_PAY=on) the payment ──
 async function runBuy(order) {
   const id = String(order.id);
   const st = buyState.get(id);
-  let auto = null; // result of the automatic payment, once tried
+  // A progress message that is deleted together with the card
+  const note = async (text) => {
+    const msg = await sendCard(text);
+    if (msg) st.msgIds.push(msg.message_id);
+  };
   try {
     await sleep(waitMs());
 
@@ -333,59 +340,31 @@ async function runBuy(order) {
 
     const seller = await counterpartyInfo(order, detail);
 
-    // AUTO_PAY=on: send the money first; only a confirmed transfer gets marked as paid
-    if (autoPay.enabled()) {
-      auto = await autoPay.pay({
-        orderId: id,
-        detail,
-        term,
-        createDate: detail.createDate || order.createDate,
-        dryRun: config.dryRun,
-        onPending: () =>
-          sendCard(
-            `⏳ <b>Payment processing</b> · order <code>${esc(id)}</code> · ${naira(a.fiat)}\n` +
-              'Do NOT pay this order by hand yet.'
-          ),
-      });
-      console.log(`[autoPay] buy order ${id}: ${auto.state}${auto.reason ? ' — ' + auto.reason : ''}`);
-    }
-
     if (config.dryRun) {
+      if (autoPay.enabled()) {
+        const r = await autoPay.pay({ orderId: id, detail, term, dryRun: true });
+        console.log(`[autoPay] buy order ${id}: ${r.state} — ${r.reason || ''}`);
+      }
       console.log(`[orderAlerts] DRY_RUN — would mark buy order ${id} as paid (${naira(a.fiat)}) and send the card`);
       st.phase = 'failed';
       return;
     }
 
-    if (auto && auto.state === 'UNKNOWN') {
-      st.phase = 'failed';
-      // Kept on screen (not deleted with the order): you need to check this one
-      await sendCard(
-        `🚨🚨 <b>CHECK NOMBA BEFORE PAYING</b> 🚨🚨\n` +
-          `Order <code>${esc(id)}</code> · ${naira(a.fiat)}\n` +
-          `Reference: <code>${esc(auto.ref)}</code>\n` +
-          `${esc(auto.reason)}. The money may have gone. The order is NOT marked as paid.`
-      );
-      return;
-    }
-
-    // Auto pay did not send anything: show the card so you can pay by hand
-    const manual = auto && auto.state === 'NOT_SENT';
-    const paidByBot = auto && auto.state === 'PAID';
-
-    // Without auto pay: mark as paid FIRST. If this fails, no normal message goes out.
-    if (!manual) await withRetry('mark paid', () =>
+    // Mark as paid FIRST. If this fails, no normal message goes out and nothing is paid.
+    await withRetry('mark paid', () =>
       p2pPost('/v5/p2p/order/pay', {
         orderId: id,
         paymentType: String(term.paymentType),
         paymentId: String(term.id),
       })
     );
-    if (!manual) console.log(`[orderAlerts] buy order ${id}: marked as paid`);
+    console.log(`[orderAlerts] buy order ${id}: marked as paid`);
 
     logTermOnce(term);
     logKeysOnce('order info', detail);
+    const auto = autoPay.enabled();
     const lines = [
-      `💰 <b>NEW ORDER · ${num2(a.qty)} ${esc(a.coin)} · ${naira(a.fiat)} - ${paidByBot ? 'PAID AUTOMATICALLY ✅' : 'SEND PAYMENT TO SELLER'}</b>`,
+      `💰 <b>NEW ORDER · ${num2(a.qty)} ${esc(a.coin)} · ${naira(a.fiat)} - SEND PAYMENT TO SELLER</b>`,
       '',
       `<b>Order ID:</b> <code>${esc(id)}</code>`,
       `<b>Amount:</b> ${Math.round(a.fiat).toLocaleString('en-US')} NGN`,
@@ -396,28 +375,18 @@ async function runBuy(order) {
       '',
       ...paymentLines(term, detail),
       '',
-      paidByBot
-        ? `✅ Sent from Nomba and marked as paid. Do not pay again. Ref: <code>${esc(auto.ref)}</code>`
-        : manual
-          ? `⚠️ NOT paid automatically: ${esc(auto.reason)}.\nPay the account above yourself, THEN mark the order as paid on Bybit.`
-          : '⚠️ Send payment to the Bank account above.',
+      auto ? '⚙️ The bot is paying this now. Do not pay by hand.' : '⚠️ Send payment to the Bank account above.',
     ];
     const msg = await sendCard(lines.join('\n'), {
       inline_keyboard: [[{ text: '📋 Copy Bank Number', copy_text: { text: String(account).slice(0, 256) } }]],
     });
-    st.phase = 'sent';
     if (msg) st.msgId = msg.message_id;
-    else console.error(`[orderAlerts] buy order ${id}: the Telegram message could not be sent`);
+    else console.error(`[orderAlerts] buy order ${id} IS marked as paid but the Telegram message could not be sent`);
+
+    if (auto) await runPayment(id, detail, term, note);
+    st.phase = 'sent';
   } catch (err) {
     st.phase = 'failed';
-    if (auto && auto.state === 'PAID') {
-      console.error(`[autoPay] buy order ${id}: PAID but not marked as paid — ${err.message}`);
-      await sendCard(
-        `🚨 <b>PAID, but not marked as paid</b>\nOrder <code>${esc(id)}</code> · Ref <code>${esc(auto.ref)}</code>\n` +
-          'Do NOT pay again. Open Bybit and mark it as paid now.'
-      );
-      return;
-    }
     console.error(`[orderAlerts] buy order ${id}: could not mark as paid — ${err.message}`);
     let heading = '';
     try {
@@ -433,6 +402,52 @@ async function runBuy(order) {
   }
 }
 
+// The order is already marked as paid here, so every failure must be loud
+async function runPayment(id, detail, term, note) {
+  let r;
+  try {
+    r = await autoPay.pay({
+      orderId: id,
+      detail,
+      term,
+      onStep: (step, info) =>
+        step === 'verifying'
+          ? note('🔄 Verifying account with Nomba...')
+          : note(`✅ Account verified, initiating transfer of ${naira(info.amount)} now...`),
+      onPending: () => note('⏳ Transfer processing, waiting for Nomba to confirm. Do NOT pay by hand.'),
+    });
+  } catch (err) {
+    r = { state: 'UNKNOWN', reason: err.message, ref: `bybit-${id}`, amount: Number(detail.amount) };
+  }
+  console.log(`[autoPay] buy order ${id}: ${r.state}${r.reason ? ' — ' + r.reason : ''}`);
+
+  if (r.state === 'PAID') {
+    await note(`✅ Transfer of ${naira(r.amount)} successful. Order marked as paid.`);
+    return;
+  }
+  // These warnings stay on screen (not deleted with the order)
+  const title =
+    r.state === 'NOT_SENT'
+      ? '🚨 <b>MARKED AS PAID BUT NOT PAID — pay this now by hand</b>'
+      : '🚨 <b>CHECK NOMBA BEFORE PAYING — the money may have gone</b>';
+  await sendCard(
+    `${title}\nOrder <code>${esc(id)}</code> · ${naira(r.amount)}\nReference: <code>${esc(r.ref)}</code>\nReason: ${esc(r.reason)}`
+  );
+}
+
+// After a restart: an order already marked as paid, with auto pay on, gets checked once
+async function checkAfterRestart(id) {
+  try {
+    if (await autoPay.confirmed(id)) return;
+  } catch (err) {
+    console.log(`[autoPay] buy order ${id}: could not check Nomba (${err.message})`);
+  }
+  await sendCard(
+    `⚠️ <b>Check this order</b>\nOrder <code>${esc(id)}</code> is marked as paid, but I found no successful Nomba transfer for it. ` +
+      'If you did not pay it by hand, check Nomba and pay the seller.'
+  );
+}
+
 // Called by the buy watcher with the latest buy orders (every 5 seconds)
 function onBuyOrders(items) {
   if (!enabled()) return;
@@ -443,8 +458,12 @@ function onBuyOrders(items) {
   for (const o of items) {
     if (!supported.includes(o.tokenId)) continue;
     const id = String(o.id);
+    if (String(o.status ?? '') === '20' && !buyState.has(id) && autoPay.enabled() && !config.dryRun) {
+      buyState.set(id, { phase: 'failed', msgId: null, msgIds: [] });
+      checkAfterRestart(id).catch((err) => console.error('[autoPay] check error:', err.message));
+    }
     if (String(o.status ?? '') === '10' && !buyState.has(id)) {
-      buyState.set(id, { phase: 'waiting', msgId: null });
+      buyState.set(id, { phase: 'waiting', msgId: null, msgIds: [] });
       console.log(`[orderAlerts] buy order ${id} detected — marking paid in ${waitMs() / 1000}s`);
       runBuy(o).catch((err) => console.error('[orderAlerts] buy flow error:', err.message));
     }
@@ -460,11 +479,11 @@ function onBuyOrders(items) {
       orderInfo(id)
         .then((d) => {
           if (d && d.status !== undefined && ACTIVE.has(String(d.status))) return;
-          return dropCard(buyState, id);
+          return dropCard(buyState, id, d && d.status);
         })
         .catch(() => {});
     } else {
-      dropCard(buyState, id).catch(() => {});
+      dropCard(buyState, id, o.status).catch(() => {});
     }
   }
 }
