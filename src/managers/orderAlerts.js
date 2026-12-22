@@ -28,6 +28,7 @@ const config = require('../config');
 const coins = require('../coins');
 const telegram = require('../telegram/bot');
 const messaging = require('./buyerMessaging');
+const autoPay = require('./autoPay');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const envNum = (name, fallback) => {
@@ -310,6 +311,7 @@ async function dropCard(map, id) {
 async function runBuy(order) {
   const id = String(order.id);
   const st = buyState.get(id);
+  let auto = null; // result of the automatic payment, once tried
   try {
     await sleep(waitMs());
 
@@ -331,26 +333,59 @@ async function runBuy(order) {
 
     const seller = await counterpartyInfo(order, detail);
 
+    // AUTO_PAY=on: send the money first; only a confirmed transfer gets marked as paid
+    if (autoPay.enabled()) {
+      auto = await autoPay.pay({
+        orderId: id,
+        detail,
+        term,
+        createDate: detail.createDate || order.createDate,
+        dryRun: config.dryRun,
+        onPending: () =>
+          sendCard(
+            `⏳ <b>Payment processing</b> · order <code>${esc(id)}</code> · ${naira(a.fiat)}\n` +
+              'Do NOT pay this order by hand yet.'
+          ),
+      });
+      console.log(`[autoPay] buy order ${id}: ${auto.state}${auto.reason ? ' — ' + auto.reason : ''}`);
+    }
+
     if (config.dryRun) {
       console.log(`[orderAlerts] DRY_RUN — would mark buy order ${id} as paid (${naira(a.fiat)}) and send the card`);
       st.phase = 'failed';
       return;
     }
 
-    // Mark as paid FIRST. If this fails, no normal message goes out.
-    await withRetry('mark paid', () =>
+    if (auto && auto.state === 'UNKNOWN') {
+      st.phase = 'failed';
+      // Kept on screen (not deleted with the order): you need to check this one
+      await sendCard(
+        `🚨🚨 <b>CHECK NOMBA BEFORE PAYING</b> 🚨🚨\n` +
+          `Order <code>${esc(id)}</code> · ${naira(a.fiat)}\n` +
+          `Reference: <code>${esc(auto.ref)}</code>\n` +
+          `${esc(auto.reason)}. The money may have gone. The order is NOT marked as paid.`
+      );
+      return;
+    }
+
+    // Auto pay did not send anything: show the card so you can pay by hand
+    const manual = auto && auto.state === 'NOT_SENT';
+    const paidByBot = auto && auto.state === 'PAID';
+
+    // Without auto pay: mark as paid FIRST. If this fails, no normal message goes out.
+    if (!manual) await withRetry('mark paid', () =>
       p2pPost('/v5/p2p/order/pay', {
         orderId: id,
         paymentType: String(term.paymentType),
         paymentId: String(term.id),
       })
     );
-    console.log(`[orderAlerts] buy order ${id}: marked as paid`);
+    if (!manual) console.log(`[orderAlerts] buy order ${id}: marked as paid`);
 
     logTermOnce(term);
     logKeysOnce('order info', detail);
     const lines = [
-      `💰 <b>NEW ORDER · ${num2(a.qty)} ${esc(a.coin)} · ${naira(a.fiat)} - SEND PAYMENT TO SELLER</b>`,
+      `💰 <b>NEW ORDER · ${num2(a.qty)} ${esc(a.coin)} · ${naira(a.fiat)} - ${paidByBot ? 'PAID AUTOMATICALLY ✅' : 'SEND PAYMENT TO SELLER'}</b>`,
       '',
       `<b>Order ID:</b> <code>${esc(id)}</code>`,
       `<b>Amount:</b> ${Math.round(a.fiat).toLocaleString('en-US')} NGN`,
@@ -361,16 +396,28 @@ async function runBuy(order) {
       '',
       ...paymentLines(term, detail),
       '',
-      '⚠️ Send payment to the Bank account above.',
+      paidByBot
+        ? `✅ Sent from Nomba and marked as paid. Do not pay again. Ref: <code>${esc(auto.ref)}</code>`
+        : manual
+          ? `⚠️ NOT paid automatically: ${esc(auto.reason)}.\nPay the account above yourself, THEN mark the order as paid on Bybit.`
+          : '⚠️ Send payment to the Bank account above.',
     ];
     const msg = await sendCard(lines.join('\n'), {
       inline_keyboard: [[{ text: '📋 Copy Bank Number', copy_text: { text: String(account).slice(0, 256) } }]],
     });
     st.phase = 'sent';
     if (msg) st.msgId = msg.message_id;
-    else console.error(`[orderAlerts] buy order ${id} IS marked as paid but the Telegram message could not be sent`);
+    else console.error(`[orderAlerts] buy order ${id}: the Telegram message could not be sent`);
   } catch (err) {
     st.phase = 'failed';
+    if (auto && auto.state === 'PAID') {
+      console.error(`[autoPay] buy order ${id}: PAID but not marked as paid — ${err.message}`);
+      await sendCard(
+        `🚨 <b>PAID, but not marked as paid</b>\nOrder <code>${esc(id)}</code> · Ref <code>${esc(auto.ref)}</code>\n` +
+          'Do NOT pay again. Open Bybit and mark it as paid now.'
+      );
+      return;
+    }
     console.error(`[orderAlerts] buy order ${id}: could not mark as paid — ${err.message}`);
     let heading = '';
     try {
