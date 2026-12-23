@@ -149,6 +149,16 @@ async function lookup(accountNumber, bankCode) {
 
 const transfer = (body) => http('POST', '/v2/transfers/bank', body);
 
+async function balance() {
+  const json = await http('GET', '/v1/accounts/balance');
+  const raw = json.data && json.data.amount;
+  const amount = Number(raw);
+  if (raw === undefined || raw === null || raw === '' || !Number.isFinite(amount)) {
+    throw new Error(`no balance in Nomba's answer: ${json.description || 'empty'}`);
+  }
+  return amount;
+}
+
 // Returns the transaction status for our reference, or null if Nomba has no such record
 async function statusOf(merchantTxRef) {
   try {
@@ -160,4 +170,4 @@ async function statusOf(merchantTxRef) {
   }
 }
 
-module.exports = { configured, banks, lookup, transfer, statusOf };
+module.exports = { configured, banks, lookup, transfer, statusOf, balance };

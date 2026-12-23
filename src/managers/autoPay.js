@@ -13,6 +13,7 @@
 // One order = one reference (bybit-<orderId>), so it can never be paid twice by the bot.
 
 const nomba = require('../nomba/client');
+const wallet = require('../nomba/balance');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const num = (key, fallback) => {
@@ -25,6 +26,9 @@ const enabled = () => String(process.env.AUTO_PAY || '').trim().toLowerCase() ==
 // Orders marked as paid whose money is not confirmed: no review/release messages for these
 const unpaid = new Set();
 const isUnpaid = (orderId) => unpaid.has(String(orderId));
+
+// Marked as paid, money not sent yet: keep it out of the balance used for buy ads
+const holdUnpaid = (orderId) => unpaid.add(String(orderId));
 
 // You paid it yourself: release reminders may go to the seller again
 const paidByHand = (orderId) => unpaid.delete(String(orderId));
@@ -156,7 +160,7 @@ const notSent = (reason) => ({ state: 'NOT_SENT', reason });
 async function pay(args) {
   const id = String(args.orderId);
   unpaid.add(id);
-  const result = await send(args);
+  const result = await send(args).finally(() => { if (!args.dryRun) wallet.markStale(); });
   if (result.state === 'PAID') unpaid.delete(id);
   return result;
 }
@@ -235,4 +239,4 @@ async function send({ orderId, detail, term, dryRun, onPending, onStep }) {
   return done({ ...result, accountName });
 }
 
-module.exports = { enabled, pay, confirmed, isUnpaid, paidByHand, accountNumberOf, findBank, sameName };
+module.exports = { enabled, pay, holdUnpaid, confirmed, isUnpaid, paidByHand, accountNumberOf, findBank, sameName };

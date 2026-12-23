@@ -182,6 +182,34 @@ async function takeCoinOffline(coin) {
   return out;
 }
 
+// One ad off the market (buy ads with too little money behind them). Same safety check as
+// a coin switch. true = it is off.
+async function pauseAd(adId, label) {
+  if (removeLooksPermanent) return false;
+  await removeOne(adId);
+  if (canaryDone) return true;
+  let ok = false;
+  let why = '';
+  try {
+    const after = await readAd(adId);
+    ok = Number(after.status) !== 10;
+    why = `status ${after.status}`;
+  } catch (err) {
+    why = err.message;
+  }
+  if (ok) {
+    canaryDone = true;
+    return true;
+  }
+  removeLooksPermanent = true;
+  console.log(`[coin] CANARY FAILED on ${label}: after Remove Ad it is not a readable offline ad (${why})`);
+  await tell(
+    `🛑 I tried to take ${label} (${adId}) offline and Bybit does not show it as an offline ad (${why}). ` +
+      'I will not remove any more ads. Check it on Bybit.'
+  );
+  return false;
+}
+
 // ── The switch ────────────────────────────────────────────
 async function switchTo(target) {
   target = String(target || '').toUpperCase();
@@ -267,4 +295,4 @@ async function retryPending() {
   }
 }
 
-module.exports = { inferActiveCoin, switchTo, retryPending, isSwitching, pendingCount, setBusyCheck };
+module.exports = { pauseAd, inferActiveCoin, switchTo, retryPending, isSwitching, pendingCount, setBusyCheck };

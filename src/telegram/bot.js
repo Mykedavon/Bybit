@@ -288,6 +288,23 @@ async function onChatText(ctx, next) {
   const text = String((msg && msg.text) || '').trim();
   if (!msg || !text || !fromMyChat(ctx)) return next();
 
+  // /nomba: read the Nomba balance now (use it right after you add money)
+  if (/^\/nomba(?:@\w+)?$/i.test(text)) {
+    const wallet = require('../nomba/balance');
+    if (!wallet.enabled()) {
+      await ctx.reply('Buying from the Nomba balance is off.');
+      return;
+    }
+    wallet.markStale();
+    const amount = await wallet.get();
+    await ctx.reply(
+      amount === null
+        ? 'I could not read the Nomba balance. Try again in a minute.'
+        : `Nomba balance: ₦${amount.toLocaleString('en-US')}. The buy ads update within a minute.`
+    );
+    return;
+  }
+
   // /follow username  and  /unfollow
   const cmd = text.match(/^\/(follow|unfollow)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
   if (cmd) {

@@ -6,6 +6,7 @@
 const { client } = require('../bybit/client');
 const config = require('../config');
 const { scheduleP2P } = require('../bybit/p2pRaw');
+const autoPay = require('./autoPay');
 
 async function getUsdcBalances() {
   const raw = await scheduleP2P(() => client.getWalletBalance('FUND'));
@@ -52,7 +53,7 @@ async function getSpendableUsdc() {
 // 30 appealing, 60 paying, 100 objectioning, 110 waiting to raise an objection
 const OPEN_BUY_STATUSES = new Set(['5', '10', '20', '30', '60', '100', '110']);
 
-async function getPendingBuyIncomingUsdc() {
+async function readOpenBuys() {
   const response = await scheduleP2P(() =>
     client.getMyOrders({
       side: '0', // 0 = buy orders
@@ -68,6 +69,13 @@ async function getPendingBuyIncomingUsdc() {
 
   const result = response.result || response;
   const items = result.items || [];
+
+  // reserved = naira of open buy orders whose money has not left your wallet yet
+  let reserved = 0;
+  for (const o of items) {
+    if (!OPEN_BUY_STATUSES.has(String(o.status))) continue;
+    if (String(o.status) === '10' || autoPay.isUnpaid(o.id)) reserved += Number(o.amount) || 0;
+  }
 
   let incoming = 0;
   for (const o of items) {
@@ -85,7 +93,9 @@ async function getPendingBuyIncomingUsdc() {
     incoming += qty;
   }
 
-  return Number(incoming.toFixed(6));
+  return { incoming: Number(incoming.toFixed(6)), reserved };
 }
 
-module.exports = { getSpendableUsdc, getUsdcBalances, getPendingBuyIncomingUsdc };
+const getPendingBuyIncomingUsdc = async () => (await readOpenBuys()).incoming;
+
+module.exports = { getSpendableUsdc, getUsdcBalances, getPendingBuyIncomingUsdc, readOpenBuys };

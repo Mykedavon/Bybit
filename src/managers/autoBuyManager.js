@@ -20,7 +20,8 @@
 const { client } = require('../bybit/client');
 const { fetchLiveBuyAds } = require('../bybit/market');
 const { scheduleP2P } = require('../bybit/p2pRaw');
-const { getUsdcBalances, getPendingBuyIncomingUsdc } = require('./inventory');
+const { getUsdcBalances, readOpenBuys } = require('./inventory');
+const nombaBalance = require('../nomba/balance');
 const { spreadNeed, spreadOk, describeNarrow } = require('./limitFilter');
 const config = require('../config');
 const coins = require('../coins');
@@ -52,6 +53,10 @@ let lastQuietMsg = null; // repeated "nothing to do" lines are printed once
 let lastStatusSig = null;
 let lastMarketSig = null;
 let lastIgnoredSig = null;
+let lastMoneySig = null; // what moved since the Nomba balance was read
+
+// Kept back from the balance for transfer fees
+const reserveNgn = () => envNumber('AUTO_BUY_RESERVE_NGN', 100);
 
 function runP2P(fn) {
   return typeof scheduleP2P === 'function' ? scheduleP2P(fn) : fn();
@@ -389,7 +394,13 @@ function quiet(tag, msg) {
 // st = { key, tag, adId, info, status, online, stuck, needsPost }
 async function applyBuyAd(st, decision, ctx) {
   const { adId, info, tag, online, needsPost } = st;
-  const { owned, desiredQty, incomingKnown, multi } = ctx;
+  const { owned, incomingKnown, multi, available } = ctx;
+  // From the Nomba balance the quantity depends on this ad's price
+  const byMoney = available !== null;
+  const desiredQty = byMoney ? floor2(available / decision.targetPrice) : ctx.desiredQty;
+  const why = byMoney
+    ? `₦${fmt(available)} in Nomba / ₦${decision.targetPrice}`
+    : `${config.autoBuy.targetTotalUsdc} target - ${fmt(owned)} owned`;
   const P = multi ? `[autoBuy] ${tag}:` : '[autoBuy]';
   const paymentIds = extractPaymentIds(adId, info);
 
@@ -404,9 +415,7 @@ async function applyBuyAd(st, decision, ctx) {
       return { ok: true, action: 'skipped', reason: 'qty_below_min_limit' };
     }
 
-    console.log(
-      `${P} posting: ${config.autoBuy.targetTotalUsdc} target - ${fmt(owned)} owned = ${fmt(buyQty)} ${config.market.coin} @ ₦${decision.targetPrice}`
-    );
+    console.log(`${P} posting: ${why} = ${fmt(buyQty)} ${config.market.coin} @ ₦${decision.targetPrice}`);
 
     // Online but stuck below the minimum order → edit quantity/price (MODIFY).
     // Offline → relist (ACTIVE). If the first one fails, try the other.
@@ -456,7 +465,9 @@ async function applyBuyAd(st, decision, ctx) {
   // Resize to the wanted quantity unless it would fall below the minimum order
   // (then the target is nearly reached and the ad is left to wind down).
   const canResize = desiredQty * decision.targetPrice >= minOrderNgn;
-  const qtySame = !incomingKnown || Math.abs(remainingQty - desiredQty) < QTY_TOLERANCE;
+  // With the Nomba balance, never leave more listed than you can pay for
+  const tooMuch = byMoney && remainingQty - desiredQty > 0.01;
+  const qtySame = !ctx.qtyKnown || (!tooMuch && Math.abs(remainingQty - desiredQty) < QTY_TOLERANCE);
   const newQty = canResize && !qtySame ? desiredQty : remainingQty;
   const qtyChanged = newQty !== remainingQty;
 
@@ -483,9 +494,7 @@ async function applyBuyAd(st, decision, ctx) {
   const changes = [];
   if (!priceSame) changes.push(`price ₦${currentPrice} → ₦${decision.targetPrice}`);
   if (qtyChanged) {
-    changes.push(
-      `qty ${fmt(remainingQty)} → ${fmt(newQty)} (${config.autoBuy.targetTotalUsdc} target - ${fmt(owned)} owned; remaining + owned was ${fmt(remainingQty + owned)})`
-    );
+    changes.push(`qty ${fmt(remainingQty)} → ${fmt(newQty)} (${why})`);
   }
   console.log(`${P} updated: ${changes.join(', ')}`);
   return res;
@@ -519,9 +528,10 @@ async function runAutoBuyCycle() {
     // ads' remaining quantity, so it must count as owned or the bot would add it back and
     // then remove it again when the order completes.
     let incoming = 0;
+    let reserved = 0; // naira of open buy orders not paid yet
     let incomingKnown = true;
     try {
-      incoming = await getPendingBuyIncomingUsdc();
+      ({ incoming, reserved } = await readOpenBuys());
     } catch (err) {
       incomingKnown = false;
       console.log(`[autoBuy] could not read pending buy orders (${err.message}) — not changing the quantity this cycle`);
@@ -531,6 +541,27 @@ async function runAutoBuyCycle() {
     const owned = spendable + onHold + incoming;
     const desiredQty = floor2(Math.max(0, config.autoBuy.targetTotalUsdc - owned));
     const trigger = config.autoBuy.triggerBelowUsdc;
+
+    // AUTO_BUY_FROM_NOMBA=on: the quantity comes from the money in Nomba, not from a coin target.
+    // available = null when it is off; qtyKnown = false when the money cannot be read.
+    const byMoney = nombaBalance.enabled();
+    let available = null;
+    let qtyKnown = incomingKnown;
+    if (byMoney) {
+      step = 'nombaBalance';
+      // Read the balance again when coins or orders moved
+      const coinTotal = Math.round(spendable + onHold);
+      const sig = [coin, coinTotal, fmt(incoming), reserved].join('|');
+      if (incomingKnown && sig !== lastMoneySig) {
+        if (lastMoneySig !== null) nombaBalance.markStale();
+        lastMoneySig = sig;
+      }
+      const balance = incomingKnown ? await nombaBalance.get() : null;
+      if (balance === null) qtyKnown = false;
+      else available = floor2(Math.max(0, balance - reserved - reserveNgn()));
+    }
+    // Too little money in Nomba for even one order on this ad
+    const broke = (st) => available !== null && available < st.minOrder;
 
     // Read every buy ad
     const states = [];
@@ -546,21 +577,25 @@ async function runAutoBuyCycle() {
         const remainingNow = Number(info.lastQuantity ?? info.quantity) || 0;
         const minOrderNow = Number(info.minAmount) || config.autoBuy.minAmountNgn;
         const stuck = online && remainingNow * (Number(info.price) || 0) < minOrderNow;
-        states.push({ ...item, info, status, online, stuck, needsPost: !online || stuck });
+        states.push({ ...item, info, status, online, stuck, minOrder: minOrderNow, needsPost: !online || stuck });
       } catch (err) {
         console.log(`[autoBuy] ${item.tag}: could not read the ad (${err.message})`);
         states.push({ ...item, error: err.message });
       }
     }
 
-    const statusSig = [coin, fmt(spendable), fmt(onHold), fmt(incoming)]
+    const statusSig = [coin, fmt(spendable), fmt(onHold), fmt(incoming), fmt(available)]
       .concat(states.map((st) => (st.error ? 'err' : [st.status, st.stuck, fmt(st.info.price), fmt(st.info.lastQuantity ?? st.info.quantity)].join(':'))))
       .join('|');
     if (sigByAd.get('all') !== statusSig) {
       sigByAd.set('all', statusSig);
       console.log(
         `[autoBuy] ${coin}: spendable ${fmt(spendable)} + sell hold ${fmt(onHold)} + buy incoming ${fmt(incoming)} = ${fmt(owned)} owned | ` +
-          `wanted buy qty ${config.autoBuy.targetTotalUsdc} - ${fmt(owned)} = ${fmt(desiredQty)} | trigger < ${trigger}`
+          (!byMoney
+            ? `wanted buy qty ${config.autoBuy.targetTotalUsdc} - ${fmt(owned)} = ${fmt(desiredQty)} | trigger < ${trigger}`
+            : available === null
+              ? 'Nomba balance unknown'
+              : `₦${fmt(available)} free in Nomba (₦${fmt(reserved)} held for unpaid orders)`)
       );
       for (const st of states) {
         if (st.error) continue;
@@ -571,10 +606,36 @@ async function runAutoBuyCycle() {
       }
     }
 
-    // An ad that needs posting while you already own enough → nothing to do for it
-    const work = states.filter((st) => !st.error && !(st.needsPost && owned >= trigger));
+    // Not enough money for one order: an online ad comes down, so nobody can order what you cannot pay
+    if (byMoney) {
+      for (const st of states) {
+        if (st.error || !st.online || !broke(st)) continue;
+        step = `pause ${st.tag}`;
+        st.paused = true;
+        if (config.dryRun) {
+          console.log(`[autoBuy] DRY_RUN — would take ${st.tag} offline`);
+          continue;
+        }
+        try {
+          if (await require('./coinManager').pauseAd(st.adId, st.tag)) {
+            console.log(`[autoBuy] ${st.tag} taken offline: ₦${fmt(available)} free in Nomba is below the minimum order ₦${st.minOrder}`);
+          }
+        } catch (err) {
+          console.log(`[autoBuy] ${st.tag}: could not take it offline (${err.message}) — trying again next cycle`);
+        }
+      }
+    }
+
+    // Skip an ad that cannot be posted: not enough money, or (coin target) you own enough
+    const idle = (st) =>
+      st.paused || (byMoney ? broke(st) || (st.needsPost && !qtyKnown) : st.needsPost && owned >= trigger);
+    const work = states.filter((st) => !st.error && !idle(st));
     if (work.length === 0) {
-      logQuiet(`[autoBuy] idle: owned ${fmt(owned)} is not below ${trigger} and the buy ad${multi ? 's are' : ' is'} offline or below the minimum order`);
+      logQuiet(
+        byMoney
+          ? `[autoBuy] idle: ${available === null ? 'the Nomba balance is unknown' : 'not enough money in Nomba for a minimum order'}`
+          : `[autoBuy] idle: owned ${fmt(owned)} is not below ${trigger} and the buy ad${multi ? 's are' : ' is'} offline or below the minimum order`
+      );
       return { ok: true, action: 'idle', spendable };
     }
     lastQuietMsg = null;
@@ -703,11 +764,11 @@ async function runAutoBuyCycle() {
     }
 
     // ── Apply, one ad at a time (a problem on one ad never stops the others) ──
-    const ctx = { owned, desiredQty, incomingKnown, multi };
+    const ctx = { owned, desiredQty, incomingKnown, qtyKnown, available, multi };
     const results = [];
     for (const st of states) {
       if (st.error) { results.push({ ok: false, step: 'read', error: st.error }); continue; }
-      if (st.needsPost && owned >= trigger) continue; // idle ad
+      if (idle(st)) continue;
       const dec = decisions[st.key];
       if (!dec || !dec.targetPrice) {
         results.push({ ok: true, action: 'skipped', reason: (dec && dec.reason) || 'no_target' });
@@ -741,7 +802,10 @@ function startAutoBuyScheduler() {
   if (timer) return;
   const intervalMs = config.autoBuy.pollSeconds * 1000;
   console.log(
-    `[autoBuy] scheduler started (every ${config.autoBuy.pollSeconds}s, trigger < ${config.autoBuy.triggerBelowUsdc} USDC, target ${config.autoBuy.targetTotalUsdc} USDC)`
+    `[autoBuy] scheduler started (every ${config.autoBuy.pollSeconds}s, ` +
+      (nombaBalance.enabled()
+        ? 'quantity from the Nomba balance)'
+        : `trigger < ${config.autoBuy.triggerBelowUsdc} USDC, target ${config.autoBuy.targetTotalUsdc} USDC)`)
   );
 
   setTimeout(() => {

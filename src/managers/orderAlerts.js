@@ -362,6 +362,7 @@ async function runBuy(order) {
       })
     );
     console.log(`[orderAlerts] buy order ${id}: marked as paid`);
+    if (autoPay.enabled()) autoPay.holdUnpaid(id);
 
     logTermOnce(term);
     logKeysOnce('order info', detail);
