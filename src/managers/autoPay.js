@@ -26,6 +26,9 @@ const enabled = () => String(process.env.AUTO_PAY || '').trim().toLowerCase() ==
 const unpaid = new Set();
 const isUnpaid = (orderId) => unpaid.has(String(orderId));
 
+// You paid it yourself: release reminders may go to the seller again
+const paidByHand = (orderId) => unpaid.delete(String(orderId));
+
 // True only if Nomba shows a successful transfer for this order
 async function confirmed(orderId) {
   const ok = nomba.configured() && (await nomba.statusOf(`bybit-${orderId}`)) === 'SUCCESS';
@@ -82,6 +85,14 @@ function sameName(a, b) {
   if (!x.size || !y.size) return false;
   const common = [...x].filter((w) => y.has(w)).length;
   return common >= 2;
+}
+
+// Sellers sometimes type the bank next to the number ("0123456789 Palmpay").
+// Exactly one 10-digit number, otherwise null.
+function accountNumberOf(value) {
+  const hits = String(value || '').replace(/(\d)[\s-]+(?=\d)/g, '$1').match(/\d+/g) || [];
+  const tens = hits.filter((d) => d.length === 10);
+  return tens.length === 1 ? tens[0] : null;
 }
 
 // ── Waiting for a final answer ────────────────────────────
@@ -144,8 +155,8 @@ async function send({ orderId, detail, term, dryRun, onPending, onStep }) {
   const max = num('AUTO_PAY_MAX_NGN', 1000000);
   if (amount > max) return done(notSent(`above your ₦${max} single-order limit`));
 
-  const accountNumber = String(term.accountNo || '').replace(/\s/g, '');
-  if (!/^\d{10}$/.test(accountNumber)) return done(notSent('the account number is not 10 digits'));
+  const accountNumber = accountNumberOf(term.accountNo);
+  if (!accountNumber) return done(notSent('could not find one 10-digit account number'));
 
   let bank;
   let accountName;
@@ -186,7 +197,7 @@ async function send({ orderId, detail, term, dryRun, onPending, onStep }) {
   } catch (err) {
     console.log(`[autoPay] ${ref}: transfer call failed (${err.message})`);
     // A clear refusal (bad request, no balance, no permission). Anything else is unknown.
-    if ([400, 401, 403, 429].includes(err.status)) rejected = err.message;
+    if (err.notSent || [400, 401, 403, 429].includes(err.status)) rejected = err.message;
   }
 
   if (!result && rejected) {
@@ -200,4 +211,4 @@ async function send({ orderId, detail, term, dryRun, onPending, onStep }) {
   return done({ ...result, accountName });
 }
 
-module.exports = { enabled, pay, confirmed, isUnpaid, findBank, sameName };
+module.exports = { enabled, pay, confirmed, isUnpaid, paidByHand, accountNumberOf, findBank, sameName };

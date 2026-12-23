@@ -87,6 +87,16 @@ bot.action(/^release:(.+)$/, async (ctx) => {
   }
 });
 
+// ── "I've paid by hand" (under a not-paid warning on a buy order) ──
+bot.action(/^paid:(.+)$/, async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  require('../managers/autoPay').paidByHand(ctx.match[1]);
+  try {
+    await ctx.answerCbQuery('Noted. Release reminders are on for this order.');
+  } catch (_) {}
+  try { await ctx.editMessageReplyMarkup(undefined); } catch (_) {}
+});
+
 // ── Follow state (kept in SQLite, so it survives a restart) ──
 // Follow ON  = Ad 2 prices itself ₦0.01 under the ad of ONE named seller.
 // Follow OFF = Ad 2 uses the normal rules (the username stays saved).

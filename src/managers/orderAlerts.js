@@ -287,11 +287,11 @@ function logTermOnce(term) {
   } catch (_) {}
 }
 
-async function sendCard(text, replyMarkup) {
+async function sendCard(text, replyMarkup, deleteAfterMs = 0) {
   const options = { parse_mode: 'HTML', disable_web_page_preview: true };
   if (replyMarkup) options.reply_markup = replyMarkup;
   for (let i = 1; i <= 3; i++) {
-    const msg = await telegram.send(config.telegram.chatId, text, options);
+    const msg = await telegram.send(config.telegram.chatId, text, options, deleteAfterMs);
     if (msg) return msg;
     await sleep(2000);
   }
@@ -302,11 +302,14 @@ async function dropCard(map, id, finalStatus) {
   const st = map.get(id);
   map.delete(id);
   if (!st) return;
-  const msgIds = [st.msgId, ...(st.msgIds || [])].filter(Boolean);
+  const completed = String(finalStatus) === '50';
+  // "Not paid" warnings go with the rest only when the order completed; otherwise they stay
+  const msgIds = [st.msgId, ...(st.msgIds || []), ...(completed ? st.warnIds || [] : [])].filter(Boolean);
   for (const msgId of msgIds) await telegram.deleteMessage(config.telegram.chatId, msgId);
   if (msgIds.length) console.log(`[orderAlerts] order ${id}: no longer active — Telegram message deleted`);
-  if (map === buyState && st.phase === 'sent' && String(finalStatus) === '50') {
-    await sendCard(`✅ <b>ORDER COMPLETED</b>\n\nOrder ID: <code>${esc(id)}</code>`);
+  if (map === buyState && st.phase === 'sent' && completed) {
+    const keepMs = envNum('ORDER_COMPLETED_DELETE_SECONDS', 180) * 1000;
+    await sendCard(`✅ <b>ORDER COMPLETED</b>\n\nOrder ID: <code>${esc(id)}</code>`, undefined, keepMs);
   }
 }
 
@@ -332,7 +335,7 @@ async function runBuy(order) {
 
     const term = chooseTerm(detail);
     if (!term) throw new Error('no payment details from the seller on this order');
-    const account = pick(term, ['accountNo', 'accountNumber', 'mobile']);
+    let account = pick(term, ['accountNo', 'accountNumber', 'mobile']);
     if (!account) throw new Error('the seller has no account number on this order');
     if (term.paymentType === undefined || term.paymentType === null || term.id === undefined || term.id === null) {
       throw new Error('the payment method has no id/type to mark paid with');
@@ -377,6 +380,7 @@ async function runBuy(order) {
       '',
       auto ? '⚙️ The bot is paying this now. Do not pay by hand.' : '⚠️ Send payment to the Bank account above.',
     ];
+    account = autoPay.accountNumberOf(account) || account; // copy the number only
     const msg = await sendCard(lines.join('\n'), {
       inline_keyboard: [[{ text: '📋 Copy Bank Number', copy_text: { text: String(account).slice(0, 256) } }]],
     });
@@ -402,6 +406,15 @@ async function runBuy(order) {
   }
 }
 
+// Button under a "not paid" warning
+const paidButton = (id) => ({ inline_keyboard: [[{ text: "✅ I've paid by hand", callback_data: `paid:${id}` }]] });
+
+async function sendWarning(id, text) {
+  const msg = await sendCard(text, paidButton(id));
+  const st = buyState.get(id);
+  if (msg && st) (st.warnIds = st.warnIds || []).push(msg.message_id);
+}
+
 // The order is already marked as paid here, so every failure must be loud
 async function runPayment(id, detail, term, note) {
   let r;
@@ -425,12 +438,12 @@ async function runPayment(id, detail, term, note) {
     await note(`✅ Transfer of ${naira(r.amount)} successful. Order marked as paid.`);
     return;
   }
-  // These warnings stay on screen (not deleted with the order)
   const title =
     r.state === 'NOT_SENT'
       ? '🚨 <b>MARKED AS PAID BUT NOT PAID — pay this now by hand</b>'
       : '🚨 <b>CHECK NOMBA BEFORE PAYING — the money may have gone</b>';
-  await sendCard(
+  await sendWarning(
+    id,
     `${title}\nOrder <code>${esc(id)}</code> · ${naira(r.amount)}\nReference: <code>${esc(r.ref)}</code>\nReason: ${esc(r.reason)}`
   );
 }
@@ -442,7 +455,8 @@ async function checkAfterRestart(id) {
   } catch (err) {
     console.log(`[autoPay] buy order ${id}: could not check Nomba (${err.message})`);
   }
-  await sendCard(
+  await sendWarning(
+    id,
     `⚠️ <b>Check this order</b>\nOrder <code>${esc(id)}</code> is marked as paid, but I found no successful Nomba transfer for it. ` +
       'If you did not pay it by hand, check Nomba and pay the seller.'
   );
@@ -459,7 +473,7 @@ function onBuyOrders(items) {
     if (!supported.includes(o.tokenId)) continue;
     const id = String(o.id);
     if (String(o.status ?? '') === '20' && !buyState.has(id) && autoPay.enabled() && !config.dryRun) {
-      buyState.set(id, { phase: 'failed', msgId: null, msgIds: [] });
+      buyState.set(id, { phase: 'sent', msgId: null, msgIds: [] });
       checkAfterRestart(id).catch((err) => console.error('[autoPay] check error:', err.message));
     }
     if (String(o.status ?? '') === '10' && !buyState.has(id)) {

@@ -3,12 +3,12 @@
 // - Applies to every sell order, any amount.
 // - The countdown starts when the bot first sees the order as "paid, waiting for release".
 // - After POST_PAY_SILENCE_MINUTES (default 10) still unreleased, it sends 3 chat messages:
-//     1. "Hello, I tried to release your coin but I could not. I'm sorry."
-//     2. "Is it that you paid a third party, or you did not pay at all?"
-//     3. "Here is my phone number: <PHONE_NUMBER>. Call me to attend to you manually."
+//     1. "Awfa I couldn’t release your coin (I’m just a bot)"
+//     2. <PHONE_NUMBER>
+//     3. "Call this number for manual release"
 // - Then it stops. No reminders after that.
 // - PHONE_NUMBER lives in the env (editable). Message texts can be changed with
-//   POST_PAY_MSG_1 / _2 / _3 (in message 3, {PHONE} is replaced by PHONE_NUMBER).
+//   POST_PAY_MSG_1 / _2 / _3 (in 2 and 3, {PHONE} is replaced by PHONE_NUMBER).
 // - Follows BUYER_MESSAGING: "off" = nothing, "dry" = log only.
 // - "Already sent" is stored in SQLite and also checked against the chat itself.
 
@@ -37,12 +37,12 @@ const phone = () => envStr('PHONE_NUMBER', '');
 function messages() {
   const p = phone();
   const list = [
-    envStr('POST_PAY_MSG_1', "Hello, I tried to release your coin but I could not. I'm sorry."),
-    envStr('POST_PAY_MSG_2', 'Is it that you paid a third party, or you did not pay at all?'),
+    envStr('POST_PAY_MSG_1', 'Awfa I couldn’t release your coin (I’m just a bot)'),
   ];
   if (p) {
     list.push(
-      envStr('POST_PAY_MSG_3', 'Here is my phone number: {PHONE}. Call me to attend to you manually.').replace(/\{PHONE\}/g, p)
+      envStr('POST_PAY_MSG_2', '{PHONE}').replace(/\{PHONE\}/g, p),
+      envStr('POST_PAY_MSG_3', 'Call this number for manual release').replace(/\{PHONE\}/g, p)
     );
   }
   return list;
@@ -166,7 +166,7 @@ function start() {
   }
   if (!phone() && !warnedPhone) {
     warnedPhone = true;
-    console.log('[silence] WARNING: PHONE_NUMBER is not set in the env — message 3 (your phone number) will be skipped');
+    console.log('[silence] WARNING: PHONE_NUMBER is not set in the env — messages 2 and 3 (your phone number) will be skipped');
   }
   console.log(
     `[silence] post-payment messages on: check every ${pollMs() / 1000}s, ` +

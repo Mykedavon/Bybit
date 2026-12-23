@@ -1,6 +1,12 @@
 // src/nomba/client.js
 // Small Nomba API client: token, bank list, account lookup, bank transfer, requery.
 // Keys come from the env only (NOMBA_ACCOUNT_ID, NOMBA_CLIENT_ID, NOMBA_CLIENT_SECRET).
+// NOMBA_PROXY_URL (optional): fixed-IP proxy for the transfer call, which Nomba only
+// accepts from a whitelisted IP. Everything else goes out directly.
+
+const http_ = require('http');
+const https = require('https');
+const tls = require('tls');
 
 const BASE = () => process.env.NOMBA_BASE_URL || 'https://api.nomba.com';
 const TIMEOUT_MS = 30000;
@@ -8,19 +14,89 @@ const TIMEOUT_MS = 30000;
 let token = null; // { value, until }
 let banksCache = null;
 
+// Failed before the request left: nothing can have been sent
+const notSent = (message) => Object.assign(new Error(message), { notSent: true });
+
+// Open a tunnel through the proxy, then speak TLS to Nomba inside it (the proxy cannot read it)
+function tunnel(proxyUrl, target) {
+  return new Promise((resolve, reject) => {
+    let proxy;
+    try { proxy = new URL(proxyUrl); } catch (_) { return reject(notSent('NOMBA_PROXY_URL is not a valid URL')); }
+    const port = Number(target.port || 443);
+    const headers = { Host: `${target.hostname}:${port}` };
+    if (proxy.username) {
+      const login = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+      headers['Proxy-Authorization'] = `Basic ${Buffer.from(login).toString('base64')}`;
+    }
+    const secure = proxy.protocol === 'https:';
+    const req = (secure ? https : http_).request({
+      host: proxy.hostname,
+      port: Number(proxy.port || (secure ? 443 : 80)),
+      method: 'CONNECT',
+      path: `${target.hostname}:${port}`,
+      headers,
+      agent: false,
+      // without this Node would check the proxy's certificate against the Host header (Nomba)
+      ...(secure ? { servername: proxy.hostname } : {}),
+    });
+    const timer = setTimeout(() => req.destroy(new Error('timed out')), TIMEOUT_MS);
+    const fail = (why) => { clearTimeout(timer); reject(notSent(`could not connect through the proxy (${why})`)); };
+    req.on('error', (err) => fail(err.code || err.message));
+    req.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) { socket.destroy(); return fail(`proxy HTTP ${res.statusCode}`); }
+      const secured = tls.connect({ socket, servername: target.hostname }, () => {
+        clearTimeout(timer);
+        resolve(secured);
+      });
+      secured.on('error', (err) => fail(err.code || err.message));
+    });
+    req.end();
+  });
+}
+
+async function viaProxy(proxyUrl, url, method, headers, body) {
+  const target = new URL(url);
+  const socket = await tunnel(proxyUrl, target);
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      target,
+      { method, headers: { ...headers, 'Content-Length': Buffer.byteLength(body || '') }, createConnection: () => socket },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('error', reject);
+        res.on('end', () => {
+          clearTimeout(timer);
+          socket.destroy();
+          const text = Buffer.concat(chunks).toString();
+          resolve({ status: res.statusCode, ok: res.statusCode >= 200 && res.statusCode < 300, json: async () => JSON.parse(text) });
+        });
+      }
+    );
+    const timer = setTimeout(() => req.destroy(new Error('Nomba timed out')), TIMEOUT_MS);
+    req.on('error', (err) => { clearTimeout(timer); socket.destroy(); reject(err); });
+    req.end(body);
+  });
+}
+
 const configured = () =>
   ['NOMBA_ACCOUNT_ID', 'NOMBA_CLIENT_ID', 'NOMBA_CLIENT_SECRET'].every((k) => String(process.env[k] || '').trim());
 
-async function http(method, path, body, auth = true) {
+async function http(method, path, body, auth = true, proxyUrl = '') {
   const headers = { accountId: String(process.env.NOMBA_ACCOUNT_ID || '').trim() };
-  if (auth) headers.Authorization = `Bearer ${await getToken()}`;
+  if (auth) {
+    try {
+      headers.Authorization = `Bearer ${await getToken()}`;
+    } catch (err) {
+      err.notSent = true;
+      throw err;
+    }
+  }
   if (body) headers['Content-Type'] = 'application/json';
-  const res = await fetch(BASE() + path, {
-    method,
-    headers,
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-  });
+  const payload = body ? JSON.stringify(body) : undefined;
+  const res = proxyUrl
+    ? await viaProxy(proxyUrl, BASE() + path, method, headers, payload)
+    : await fetch(BASE() + path, { method, headers, body: payload, signal: AbortSignal.timeout(TIMEOUT_MS) });
   let json = {};
   try { json = await res.json(); } catch (_) {}
   if (!res.ok) {
@@ -70,7 +146,8 @@ async function lookup(accountNumber, bankCode) {
   return name;
 }
 
-const transfer = (body) => http('POST', '/v2/transfers/bank', body);
+const transfer = (body) =>
+  http('POST', '/v2/transfers/bank', body, true, String(process.env.NOMBA_PROXY_URL || '').trim());
 
 // Returns the transaction status for our reference, or null if Nomba has no such record
 async function statusOf(merchantTxRef) {
