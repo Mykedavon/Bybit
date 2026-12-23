@@ -1,8 +1,8 @@
 // src/nomba/client.js
 // Small Nomba API client: token, bank list, account lookup, bank transfer, requery.
 // Keys come from the env only (NOMBA_ACCOUNT_ID, NOMBA_CLIENT_ID, NOMBA_CLIENT_SECRET).
-// NOMBA_PROXY_URL (optional): fixed-IP proxy for the transfer call, which Nomba only
-// accepts from a whitelisted IP. Everything else goes out directly.
+// NOMBA_PROXY_URL (optional): fixed-IP proxy. With an IP whitelist on, Nomba rejects
+// calls from any other address, so every Nomba request goes through it.
 
 const http_ = require('http');
 const https = require('https');
@@ -82,7 +82,7 @@ async function viaProxy(proxyUrl, url, method, headers, body) {
 const configured = () =>
   ['NOMBA_ACCOUNT_ID', 'NOMBA_CLIENT_ID', 'NOMBA_CLIENT_SECRET'].every((k) => String(process.env[k] || '').trim());
 
-async function http(method, path, body, auth = true, proxyUrl = '') {
+async function http(method, path, body, auth = true) {
   const headers = { accountId: String(process.env.NOMBA_ACCOUNT_ID || '').trim() };
   if (auth) {
     try {
@@ -94,6 +94,7 @@ async function http(method, path, body, auth = true, proxyUrl = '') {
   }
   if (body) headers['Content-Type'] = 'application/json';
   const payload = body ? JSON.stringify(body) : undefined;
+  const proxyUrl = String(process.env.NOMBA_PROXY_URL || '').trim();
   const res = proxyUrl
     ? await viaProxy(proxyUrl, BASE() + path, method, headers, payload)
     : await fetch(BASE() + path, { method, headers, body: payload, signal: AbortSignal.timeout(TIMEOUT_MS) });
@@ -146,8 +147,7 @@ async function lookup(accountNumber, bankCode) {
   return name;
 }
 
-const transfer = (body) =>
-  http('POST', '/v2/transfers/bank', body, true, String(process.env.NOMBA_PROXY_URL || '').trim());
+const transfer = (body) => http('POST', '/v2/transfers/bank', body);
 
 // Returns the transaction status for our reference, or null if Nomba has no such record
 async function statusOf(merchantTxRef) {
