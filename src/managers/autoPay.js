@@ -95,6 +95,36 @@ function accountNumberOf(value) {
   return tens.length === 1 ? tens[0] : null;
 }
 
+// Where the bank may be written, best first: the bank name field (sellers sometimes put their
+// own name there), the payment method, then any words typed beside the account number.
+function bankNames(term) {
+  return [
+    term.bankName,
+    term.paymentConfigVo && term.paymentConfigVo.paymentName,
+    String(term.accountNo || '').replace(/[^a-z ]/gi, ' '),
+  ].map((n) => String(n || '').trim()).filter(Boolean);
+}
+
+// -> { bank, accountName } only when Nomba's account name matches the seller, else { reason }
+async function verifyAccount(list, accountNumber, term) {
+  const names = bankNames(term);
+  const tried = new Set();
+  let reason = '';
+  for (const name of names) {
+    const bank = findBank(list, name);
+    if (!bank || tried.has(bank.code)) continue;
+    tried.add(bank.code);
+    try {
+      const accountName = await nomba.lookup(accountNumber, bank.code);
+      if (sameName(accountName, term.realName)) return { bank, accountName };
+      reason = `account name "${accountName}" at ${bank.name} does not match the seller "${term.realName || ''}"`;
+    } catch (err) {
+      reason = `${bank.name}: ${err.message}`;
+    }
+  }
+  return { reason: reason || `could not match a bank from "${names.join('" or "')}"` };
+}
+
 // ── Waiting for a final answer ────────────────────────────
 const FAILED = new Set(['REFUND', 'CANCELLED', 'PAYMENT_FAILED', 'REVERSED_BY_VENDOR']);
 
@@ -158,21 +188,15 @@ async function send({ orderId, detail, term, dryRun, onPending, onStep }) {
   const accountNumber = accountNumberOf(term.accountNo);
   if (!accountNumber) return done(notSent('could not find one 10-digit account number'));
 
-  let bank;
-  let accountName;
-  // Some sellers leave the bank name empty: then the payment method name is the bank
-  const bankName = String(term.bankName || '').trim() || (term.paymentConfigVo && term.paymentConfigVo.paymentName) || '';
   await step('verifying');
+  let found;
   try {
-    bank = findBank(await nomba.banks(), bankName);
-    if (!bank) return done(notSent(`could not match the bank "${bankName}" to exactly one Nomba bank`));
-    accountName = await nomba.lookup(accountNumber, bank.code);
+    found = await verifyAccount(await nomba.banks(), accountNumber, term);
   } catch (err) {
     return done(notSent(err.message));
   }
-  if (!sameName(accountName, term.realName)) {
-    return done(notSent(`account name "${accountName}" does not match the seller "${term.realName || ''}"`));
-  }
+  if (found.reason) return done(notSent(found.reason));
+  const { bank, accountName } = found;
 
   if (dryRun) return done({ ...notSent(`DRY_RUN — would pay ${accountName} at ${bank.name}`), accountName });
 
@@ -191,7 +215,7 @@ async function send({ orderId, detail, term, dryRun, onPending, onStep }) {
       accountName,
       bankCode: bank.code,
       merchantTxRef: ref,
-      narration: `P2P ${orderId}`,
+      narration: String(process.env.AUTO_PAY_NARRATION || '').trim() || 'Gift from DAVOX',
     });
     result = verdict(String((res.data && res.data.status) || '').toUpperCase());
   } catch (err) {
