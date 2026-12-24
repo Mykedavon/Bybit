@@ -667,7 +667,7 @@ async function runAutoBuyCycle() {
 
     // One market read serves every ad
     step = 'fetchLiveBuyAds';
-    const marketBuyAds = await fetchLiveBuyAds(20);
+    const marketBuyAds = await fetchLiveBuyAds(100);
     const others = excludeOwnAds(marketBuyAds);
     const reliable = others.filter(isGenuineBuyer);
     const narrow = reliable.filter((ad) => !spreadOk(ad));
