@@ -307,10 +307,6 @@ async function dropCard(map, id, finalStatus) {
   const msgIds = [st.msgId, ...(st.msgIds || []), ...(completed ? st.warnIds || [] : [])].filter(Boolean);
   for (const msgId of msgIds) await telegram.deleteMessage(config.telegram.chatId, msgId);
   if (msgIds.length) console.log(`[orderAlerts] order ${id}: no longer active — Telegram message deleted`);
-  if (map === buyState && st.phase === 'sent' && completed) {
-    const keepMs = envNum('ORDER_COMPLETED_DELETE_SECONDS', 180) * 1000;
-    await sendCard(`✅ <b>ORDER COMPLETED</b>\n\nOrder ID: <code>${esc(id)}</code>`, undefined, keepMs);
-  }
 }
 
 // ── BUY: mark paid first, then the card, then (AUTO_PAY=on) the payment ──
@@ -407,23 +403,29 @@ async function runBuy(order) {
   }
 }
 
-// Button under a "not paid" warning
-const paidButton = (id) => ({ inline_keyboard: [[{ text: "✅ I've paid by hand", callback_data: `paid:${id}` }]] });
+// Buttons under a "not paid" warning, side by side
+const warningButtons = (id, proceed) => ({
+  inline_keyboard: [[
+    ...(proceed ? [{ text: '▶️ Proceed', callback_data: `proceed:${id}` }] : []),
+    { text: "✅ I've paid", callback_data: `paid:${id}` },
+  ]],
+});
 
-async function sendWarning(id, text) {
-  const msg = await sendCard(text, paidButton(id));
+async function sendWarning(id, text, proceed = false) {
+  const msg = await sendCard(text, warningButtons(id, proceed));
   const st = buyState.get(id);
   if (msg && st) (st.warnIds = st.warnIds || []).push(msg.message_id);
 }
 
 // The order is already marked as paid here, so every failure must be loud
-async function runPayment(id, detail, term, note) {
+async function runPayment(id, detail, term, note, approved) {
   let r;
   try {
     r = await autoPay.pay({
       orderId: id,
       detail,
       term,
+      approved,
       onStep: (step, info) =>
         step === 'verifying'
           ? note('🔄 Verifying account with Nomba...')
@@ -443,10 +445,40 @@ async function runPayment(id, detail, term, note) {
     r.state === 'NOT_SENT'
       ? '🚨 <b>MARKED AS PAID BUT NOT PAID — pay this now by hand</b>'
       : '🚨 <b>CHECK NOMBA BEFORE PAYING — the money may have gone</b>';
+  const proceed = r.state === 'NOT_SENT' && autoPay.canProceed(id);
+  const hint = !proceed
+    ? ''
+    : r.mismatch
+      ? `\n\n▶️ Proceed sends it to <b>${esc(r.mismatch.accountName)}</b> at ${esc(r.mismatch.bank.name)} anyway. Do not tap it if you already paid.`
+      : '\n\n▶️ Proceed tries the payment again. Do not tap it if you already paid.';
   await sendWarning(
     id,
-    `${title}\nOrder <code>${esc(id)}</code> · ${naira(r.amount)}\nReference: <code>${esc(r.ref)}</code>\nReason: ${esc(r.reason)}`
+    `${title}\nOrder <code>${esc(id)}</code> · ${naira(r.amount)}\nReference: <code>${esc(r.ref)}</code>\nReason: ${esc(r.reason)}${hint}`,
+    proceed
   );
+}
+
+// Proceed button
+async function proceedOrder(orderId) {
+  const id = String(orderId);
+  const saved = autoPay.takeRetry(id);
+  if (!saved) return { ok: false, message: 'Nothing to retry (already tapped, or the bot restarted). Pay by hand.' };
+  let d;
+  try {
+    d = await withRetry('order info', () => orderInfo(id));
+  } catch (err) {
+    return { ok: false, message: `Could not check the order (${err.message}). Nothing sent; pay by hand.` };
+  }
+  // Only while you are marked as paid and the seller has not released
+  if (String(d && d.status) !== '20') return { ok: false, message: 'This order is no longer waiting for release. Nothing sent.' };
+  const note = async (text) => {
+    const msg = await sendCard(text);
+    const st = buyState.get(id);
+    if (msg && st) st.msgIds.push(msg.message_id);
+  };
+  // Runs on its own: the button tap must be answered quickly
+  runPayment(id, saved.detail, saved.term, note, saved.approved).catch((err) => console.error('[autoPay] proceed error:', err.message));
+  return { ok: true, message: 'Sending the payment now…' };
 }
 
 // After a restart: an order already marked as paid, with auto pay on, gets checked once
@@ -638,4 +670,4 @@ function stop() {
   }
 }
 
-module.exports = { start, stop, onBuyOrders, pollSell, releaseOrder };
+module.exports = { start, stop, onBuyOrders, pollSell, releaseOrder, proceedOrder };

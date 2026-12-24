@@ -89,7 +89,23 @@ bot.action(/^release:(.+)$/, async (ctx) => {
   }
 });
 
-// ── "I've paid by hand" (under a not-paid warning on a buy order) ──
+// ── Proceed (pay anyway, under a not-paid warning on a buy order) ──
+bot.action(/^proceed:(.+)$/, async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  // Take the buttons away first, so it cannot be tapped twice
+  try { await ctx.editMessageReplyMarkup(undefined); } catch (_) {}
+  let r;
+  try {
+    r = await require('../managers/orderAlerts').proceedOrder(ctx.match[1]);
+  } catch (err) {
+    r = { ok: false, message: err.message };
+  }
+  try {
+    await ctx.answerCbQuery(String(r.message).slice(0, 190), { show_alert: !r.ok });
+  } catch (_) {}
+});
+
+// ── "I've paid" (under a not-paid warning on a buy order) ──
 bot.action(/^paid:(.+)$/, async (ctx) => {
   if (!fromMyChat(ctx)) return ctx.answerCbQuery();
   require('../managers/autoPay').paidByHand(ctx.match[1]);

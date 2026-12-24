@@ -31,7 +31,10 @@ const isUnpaid = (orderId) => unpaid.has(String(orderId));
 const holdUnpaid = (orderId) => unpaid.add(String(orderId));
 
 // You paid it yourself: release reminders may go to the seller again
-const paidByHand = (orderId) => unpaid.delete(String(orderId));
+const paidByHand = (orderId) => {
+  retries.delete(String(orderId));
+  return unpaid.delete(String(orderId));
+};
 
 // True only if Nomba shows a successful transfer for this order
 async function confirmed(orderId) {
@@ -114,6 +117,7 @@ async function verifyAccount(list, accountNumber, term) {
   const names = bankNames(term);
   const tried = new Set();
   let reason = '';
+  let mismatch = null; // the account exists, but under another name
   for (const name of names) {
     const bank = findBank(list, name);
     if (!bank || tried.has(bank.code)) continue;
@@ -122,11 +126,14 @@ async function verifyAccount(list, accountNumber, term) {
       const accountName = await nomba.lookup(accountNumber, bank.code);
       if (sameName(accountName, term.realName)) return { bank, accountName };
       reason = `account name "${accountName}" at ${bank.name} does not match the seller "${term.realName || ''}"`;
+      mismatch = mismatch || { bank, accountName, accountNumber, reason };
     } catch (err) {
       reason = `${bank.name}: ${err.message}`;
     }
   }
-  return { reason: reason || `could not match a bank from "${names.join('" or "')}"` };
+  if (mismatch) return { reason: mismatch.reason, mismatch };
+  if (!tried.size) return { reason: `could not match a bank from "${names.join('" or "')}"`, final: true };
+  return { reason };
 }
 
 // ── Waiting for a final answer ────────────────────────────
@@ -154,7 +161,13 @@ async function waitForResult(ref, onPending) {
   return { state: 'UNKNOWN', reason: 'Nomba has not confirmed the transfer yet' };
 }
 
-const notSent = (reason) => ({ state: 'NOT_SENT', reason });
+// final = trying again cannot help
+const notSent = (reason, more) => ({ state: 'NOT_SENT', reason, ...more });
+const FINAL = { final: true };
+
+// orderId -> what the Proceed button needs (lost on restart)
+const retries = new Map();
+const canProceed = (orderId) => retries.has(String(orderId));
 
 // { orderId, detail, term } -> { state, reason, ref, amount, accountName }
 async function pay(args) {
@@ -162,10 +175,24 @@ async function pay(args) {
   unpaid.add(id);
   const result = await send(args).finally(() => { if (!args.dryRun) wallet.markStale(); });
   if (result.state === 'PAID') unpaid.delete(id);
+  // Proceed is offered only when nothing left the wallet and another try can work
+  if (result.state === 'NOT_SENT' && !result.final && !args.dryRun) {
+    retries.set(id, { detail: args.detail, term: args.term, approved: result.mismatch || args.approved || null });
+  } else {
+    retries.delete(id);
+  }
   return result;
 }
 
-async function send({ orderId, detail, term, dryRun, onPending, onStep }) {
+// -> the stored details, once (a second tap finds nothing)
+function takeRetry(orderId) {
+  const id = String(orderId);
+  const r = retries.get(id) || null;
+  retries.delete(id);
+  return r;
+}
+
+async function send({ orderId, detail, term, dryRun, onPending, onStep, approved }) {
   const step = async (name, info) => {
     if (onStep) await Promise.resolve(onStep(name, info)).catch(() => {});
   };
@@ -184,29 +211,36 @@ async function send({ orderId, detail, term, dryRun, onPending, onStep }) {
   } catch (err) {
     return done({ state: 'UNKNOWN', reason: `could not check Nomba for an earlier transfer (${err.message})` });
   }
-  if (before) return done(verdict(before) || (await waitForResult(ref, onPending)));
+  if (before) {
+    const v = verdict(before);
+    // A transfer that already failed keeps its reference: it cannot be sent again
+    return done(v ? { ...v, ...(v.state === 'NOT_SENT' ? FINAL : {}) } : await waitForResult(ref, onPending));
+  }
 
   const max = num('AUTO_PAY_MAX_NGN', 1000000);
-  if (amount > max) return done(notSent(`above your ₦${max} single-order limit`));
+  if (amount > max) return done(notSent(`above your ₦${max} single-order limit`, FINAL));
 
   const accountNumber = accountNumberOf(term.accountNo);
-  if (!accountNumber) return done(notSent('could not find one 10-digit account number'));
+  if (!accountNumber) return done(notSent('could not find one 10-digit account number', FINAL));
 
-  await step('verifying');
-  let found;
-  try {
-    found = await verifyAccount(await nomba.banks(), accountNumber, term);
-  } catch (err) {
-    return done(notSent(err.message));
+  // approved = you tapped Proceed on a name mismatch: pay exactly the account you were shown
+  let found = approved && approved.accountNumber === accountNumber ? approved : null;
+  if (!found) {
+    await step('verifying');
+    try {
+      found = await verifyAccount(await nomba.banks(), accountNumber, term);
+    } catch (err) {
+      return done(notSent(err.message));
+    }
+    if (found.reason) return done(notSent(found.reason, { mismatch: found.mismatch, final: found.final }));
   }
-  if (found.reason) return done(notSent(found.reason));
   const { bank, accountName } = found;
 
   if (dryRun) return done({ ...notSent(`DRY_RUN — would pay ${accountName} at ${bank.name}`), accountName });
 
   const daily = num('AUTO_PAY_DAILY_MAX_NGN', 0);
   const today = spentToday();
-  if (daily && today.total + amount > daily) return done(notSent(`would pass your ₦${daily} daily limit`));
+  if (daily && today.total + amount > daily) return done(notSent(`would pass your ₦${daily} daily limit`, FINAL));
   today.total += amount; // reserve before sending so two orders cannot both slip under the limit
   await step('sending', { amount, accountName });
 
@@ -239,4 +273,4 @@ async function send({ orderId, detail, term, dryRun, onPending, onStep }) {
   return done({ ...result, accountName });
 }
 
-module.exports = { enabled, pay, holdUnpaid, confirmed, isUnpaid, paidByHand, accountNumberOf, findBank, sameName };
+module.exports = { enabled, pay, canProceed, takeRetry, holdUnpaid, confirmed, isUnpaid, paidByHand, accountNumberOf, findBank, sameName };
