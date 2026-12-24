@@ -679,6 +679,23 @@ async function runAutoBuyCycle() {
       ignored.forEach((l) => console.log(`[autoBuy]${l}`));
     }
 
+    // The top of the market as the bot sees it, printed when it changes
+    const top = [...others]
+      .sort((a, b) => Number(b.price) - Number(a.price))
+      .slice(0, 6)
+      .map((ad) => {
+        const out = !isGenuineBuyer(ad)
+          ? `unreliable ${Math.round((ad.completionRate || 0) * 100)}%/${ad.recentOrders} orders`
+          : !spreadOk(ad) ? 'narrow limits'
+          : (Number(ad.lastQuantity ?? ad.quantity) || 0) < config.autoBuy.minCompetitorQtyUsdc ? 'little coin' : 'counts';
+        return `${ad.nickName || 'unknown'} ₦${Number(ad.price)} [₦${Number(ad.minAmount)}–${Number(ad.maxAmount)}, ${out}]`;
+      })
+      .join(' · ');
+    if (top !== sigByAd.get('top')) {
+      sigByAd.set('top', top);
+      console.log(`[autoBuy] top of market: ${top}`);
+    }
+
     // ── Targets ───────────────────────────────────────────
     step = 'computeBuyTarget';
     const byKey = Object.fromEntries(states.map((st) => [st.key, st]));
