@@ -14,12 +14,14 @@ bot.catch((err) => {
 });
 
 // ── Bot mode state ────────────────────────────────────────
-// Two separate switches, both reset to 'auto' on restart:
+// Two separate switches, reset on restart to 'auto' (or to 'manual' with
+// SELL_START_MANUAL=on / BUY_START_MANUAL=on):
 //   sellMode: 'manual' = the bot never changes the PRICE of your sell ads.
 //             It still keeps the quantity up to date and still messages buyers.
 //   buyMode:  'manual' = the bot does not touch the buy ad at all.
-let sellMode = 'auto';
-let buyMode = 'auto';
+const startMode = (name) => (String(process.env[name] || '').trim().toLowerCase() === 'on' ? 'manual' : 'auto');
+let sellMode = startMode('SELL_START_MANUAL');
+let buyMode = startMode('BUY_START_MANUAL');
 let panelMessageId = null;
 
 function getMode() { return sellMode; }

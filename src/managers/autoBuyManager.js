@@ -200,6 +200,26 @@ function computeBuyTarget(filteredAds) {
   };
 }
 
+// Fewer than AUTO_BUY_THIN_MARKET_BIDS (default 3) bids cover your size: one bid on its own
+// (or none) says little, so also look at every reliable bid with enough coin, and take the
+// cheaper answer. With no bid at all your price can only come down, never go up.
+function checkThinMarket(main, usable, genuine, currentPrice) {
+  if (usable >= envNumber('AUTO_BUY_THIN_MARKET_BIDS', 3)) return main;
+  const wider = computeBuyTarget(
+    genuine.filter((ad) => (Number(ad.lastQuantity ?? ad.quantity) || 0) >= config.autoBuy.minCompetitorQtyUsdc)
+  );
+  if (!wider.targetPrice) return main;
+
+  const why = `only ${usable} bid(s) cover ₦${config.autoBuy.filterFiatNgn}, so all reliable bids are checked`;
+  if (main.targetPrice) {
+    return wider.targetPrice < main.targetPrice ? { ...wider, reason: `${why} | ${wider.reason}` } : main;
+  }
+  if (Number.isFinite(currentPrice) && currentPrice > 0 && wider.targetPrice >= currentPrice) {
+    return { ...wider, targetPrice: currentPrice, reason: `${why} | they are not below your ₦${currentPrice}, so it stays` };
+  }
+  return { ...wider, reason: `${why} | ${wider.reason}` };
+}
+
 // ── Read ad info via SDK (retries on rate limit) ──────────
 async function fetchBuyAdInfo(adId, attempts = 4) {
   for (let i = 1; i <= attempts; i++) {
@@ -665,6 +685,8 @@ async function runAutoBuyCycle() {
     const decisions = {};
 
     decisions.main = computeBuyTarget(matched);
+    const mainNow = byKey.main && byKey.main.info && byKey.main.online ? Number(byKey.main.info.price) : null;
+    decisions.main = checkThinMarket(decisions.main, matched.length, genuine, mainNow);
     if (!decisions.main.targetPrice) {
       console.log(
         `[autoBuy] market: ${marketBuyAds.length} ads, ${genuine.length} count as competition, 0 usable (need ≥ ${config.autoBuy.minCompetitorQtyUsdc} and range covering ₦${config.autoBuy.filterFiatNgn})${multi ? ' — buy ad 2 skipped' : ' — skipping'}`
