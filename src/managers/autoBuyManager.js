@@ -205,8 +205,13 @@ function computeBuyTarget(filteredAds) {
 // cheaper answer. With no bid at all your price can only come down, never go up.
 function checkThinMarket(main, usable, genuine, currentPrice) {
   if (usable >= envNumber('AUTO_BUY_THIN_MARKET_BIDS', 3)) return main;
+  // Bids whose minimum order is above your size are a different market: never compare with them
   const wider = computeBuyTarget(
-    genuine.filter((ad) => (Number(ad.lastQuantity ?? ad.quantity) || 0) >= config.autoBuy.minCompetitorQtyUsdc)
+    genuine.filter(
+      (ad) =>
+        (Number(ad.lastQuantity ?? ad.quantity) || 0) >= config.autoBuy.minCompetitorQtyUsdc &&
+        !(Number(ad.minAmount) > config.autoBuy.filterFiatNgn)
+    )
   );
   if (!wider.targetPrice) return main;
 
@@ -680,7 +685,8 @@ async function runAutoBuyCycle() {
     }
 
     // The top of the market as the bot sees it, printed when it changes
-    const top = [...others]
+    const top = others
+      .filter((ad) => !(Number(ad.minAmount) > config.autoBuy.filterFiatNgn))
       .sort((a, b) => Number(b.price) - Number(a.price))
       .slice(0, 6)
       .map((ad) => {
