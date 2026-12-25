@@ -309,6 +309,10 @@ async function dropCard(map, id, finalStatus) {
   if (msgIds.length) console.log(`[orderAlerts] order ${id}: no longer active — Telegram message deleted`);
 }
 
+// MARK_PAID=off: something else (e.g. Nomba's P2P manager) handles buy orders. The bot then
+// only shows the order: it does not mark it paid and does not pay it, whatever AUTO_PAY says.
+const markPaidEnabled = () => String(process.env.MARK_PAID || 'on').trim().toLowerCase() !== 'off';
+
 // ── BUY: mark paid first, then the card, then (AUTO_PAY=on) the payment ──
 async function runBuy(order) {
   const id = String(order.id);
@@ -322,7 +326,9 @@ async function runBuy(order) {
     await sleep(waitMs());
 
     const detail = await withRetry('order info', () => orderInfo(id));
-    if (detail && detail.status !== undefined && String(detail.status) !== '10') {
+    const handled = markPaidEnabled();
+    const open = handled ? ['10'] : ['10', '20']; // someone else may mark it paid before we look
+    if (detail && detail.status !== undefined && !open.includes(String(detail.status))) {
       console.log(`[orderAlerts] buy order ${id}: status is now ${detail.status} (not waiting for payment) — nothing to do`);
       st.phase = 'failed';
       return;
@@ -338,6 +344,27 @@ async function runBuy(order) {
     }
 
     const seller = await counterpartyInfo(order, detail);
+
+    if (!handled) {
+      const lines = [
+        `💰 <b>NEW ORDER · ${num2(a.qty)} ${esc(a.coin)} · ${naira(a.fiat)}</b>`,
+        '',
+        `<b>Order ID:</b> <code>${esc(id)}</code>`,
+        `<b>Amount:</b> ${Math.round(a.fiat).toLocaleString('en-US')} NGN`,
+        `<b>Seller:</b> ${esc(seller.name)}`,
+        '',
+        ...paymentLines(term, detail),
+        '',
+        "ℹ️ The bot did NOT mark this paid or pay it. If Nomba's P2P manager is handling it, do not pay again.",
+      ];
+      const msg = await sendCard(lines.join('\n'), {
+        inline_keyboard: [[{ text: '📋 Copy Bank Number', copy_text: { text: String(autoPay.accountNumberOf(account) || account).slice(0, 256) } }]],
+      });
+      if (msg) st.msgId = msg.message_id;
+      console.log(`[orderAlerts] buy order ${id}: MARK_PAID=off — card only, not marked paid or paid`);
+      st.phase = 'sent';
+      return;
+    }
 
     if (config.dryRun) {
       if (autoPay.enabled()) {
@@ -388,14 +415,14 @@ async function runBuy(order) {
     st.phase = 'sent';
   } catch (err) {
     st.phase = 'failed';
-    console.error(`[orderAlerts] buy order ${id}: could not mark as paid — ${err.message}`);
+    console.error(`[orderAlerts] buy order ${id}: ${markPaidEnabled() ? 'could not mark as paid' : 'could not show the order'} — ${err.message}`);
     let heading = '';
     try {
       const a = amounts(order, null);
       heading = `${num2(a.qty)} ${a.coin} · ${naira(a.fiat)}`;
     } catch (_) {}
     await sendCard(
-      `⚠️⚠️ <b>Couldn't mark as paid</b> ⚠️⚠️\n` +
+      `⚠️⚠️ <b>${markPaidEnabled() ? "Couldn't mark as paid" : "Couldn't read a new buy order"}</b> ⚠️⚠️\n` +
         `Order <code>${esc(id)}</code>${heading ? ' · ' + esc(heading) : ''}\n` +
         `Reason: ${esc(err.message)}\n` +
         `Open the order on Bybit and handle it manually.`
@@ -505,13 +532,13 @@ function onBuyOrders(items) {
   for (const o of items) {
     if (!supported.includes(o.tokenId)) continue;
     const id = String(o.id);
-    if (String(o.status ?? '') === '20' && !buyState.has(id) && autoPay.enabled() && !config.dryRun) {
+    if (String(o.status ?? '') === '20' && !buyState.has(id) && markPaidEnabled() && autoPay.enabled() && !config.dryRun) {
       buyState.set(id, { phase: 'sent', msgId: null, msgIds: [] });
       checkAfterRestart(id).catch((err) => console.error('[autoPay] check error:', err.message));
     }
     if (String(o.status ?? '') === '10' && !buyState.has(id)) {
       buyState.set(id, { phase: 'waiting', msgId: null, msgIds: [] });
-      console.log(`[orderAlerts] buy order ${id} detected — marking paid in ${waitMs() / 1000}s`);
+      console.log(`[orderAlerts] buy order ${id} detected — ${markPaidEnabled() ? 'marking paid' : 'showing it'} in ${waitMs() / 1000}s`);
       runBuy(o).catch((err) => console.error('[orderAlerts] buy flow error:', err.message));
     }
   }
