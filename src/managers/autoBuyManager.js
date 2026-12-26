@@ -116,7 +116,7 @@ function matchesBuyMarketFilters(ad, targetFiat = config.autoBuy.filterFiatNgn) 
   return true;
 }
 
-// ── #1 vs #2 competitive pricing ─────────
+// ── #1 vs the next three competitive pricing ─────────
 function computeBuyTarget(filteredAds) {
   const sortedDesc = [...filteredAds]
     .filter((ad) => Number.isFinite(Number(ad.price)) && Number(ad.price) > 0)
@@ -139,18 +139,22 @@ function computeBuyTarget(filteredAds) {
   const d1 = (n) => Number(n).toFixed(2);
   let anchorPrice = first;
   let rankTarget = 1;
-  let selectionReason = `#1 and #2 are within ₦${d1(maxSpread)} → bidding above #1 (₦${d1(first)})`;
+  let selectionReason = `only one bid to compare → bidding above #1 (₦${d1(first)})`;
 
   if (second !== null) {
     const gap1to2 = first - second;
-    // #1 is skipped only when it stands alone, far above #2. The top-10 average and #3 are not
-    // used: lower bids pulled the average down and kept us second behind a normal #1.
-    if (gap1to2 > maxSpread + 1e-9) {
+    // #1 is compared with the average of the next three bids (our own ads are not in this list).
+    // Above that average by more than the allowance: leave #1 alone and sit second.
+    const next3 = sortedDesc.slice(1, 4).map((ad) => Number(ad.price));
+    const avgNext = next3.reduce((sum, p) => sum + p, 0) / next3.length;
+    const limit = avgNext + maxSpread;
+    const vs = `the average of the next ${next3.length} (₦${d1(avgNext)}) + ₦${d1(maxSpread)} = ₦${d1(limit)}`;
+    if (first > limit + 1e-9) {
       anchorPrice = second;
       rankTarget = 2;
-      selectionReason =
-        `#1 (₦${d1(first)}) is ₦${d1(gap1to2)} above #2 (₦${d1(second)}) — more than the ₦${d1(maxSpread)} allowed, so it is treated as an outlier → ` +
-        `bidding above #2 and sitting second`;
+      selectionReason = `#1 (₦${d1(first)}) is above ${vs} → bidding above #2 (₦${d1(second)}) and sitting second`;
+    } else {
+      selectionReason = `#1 (₦${d1(first)}) is within ${vs} → bidding above #1`;
     }
   }
 
