@@ -116,7 +116,7 @@ function matchesBuyMarketFilters(ad, targetFiat = config.autoBuy.filterFiatNgn) 
   return true;
 }
 
-// ── Top-10 average + #1 vs #2 competitive pricing ─────────
+// ── #1 vs #2 competitive pricing ─────────
 function computeBuyTarget(filteredAds) {
   const sortedDesc = [...filteredAds]
     .filter((ad) => Number.isFinite(Number(ad.price)) && Number(ad.price) > 0)
@@ -139,26 +139,18 @@ function computeBuyTarget(filteredAds) {
   const d1 = (n) => Number(n).toFixed(2);
   let anchorPrice = first;
   let rankTarget = 1;
-  let selectionReason = `top bids are within ₦${d1(maxSpread)} of each other and of the top-10 average → bidding above #1 (₦${d1(first)})`;
+  let selectionReason = `#1 and #2 are within ₦${d1(maxSpread)} → bidding above #1 (₦${d1(first)})`;
 
   if (second !== null) {
     const gap1to2 = first - second;
-    const gap1to3 = third !== null ? first - third : gap1to2;
-    const gap1toAvg = first - avgTop10;
-
-    const top3Tight = gap1to2 <= maxSpread + 1e-9 && gap1to3 <= maxSpread + 1e-9;
-    const closeToAvg = gap1toAvg <= maxSpread + 1e-9;
-
-    if (!top3Tight || !closeToAvg) {
+    // #1 is skipped only when it stands alone, far above #2. The top-10 average and #3 are not
+    // used: lower bids pulled the average down and kept us second behind a normal #1.
+    if (gap1to2 > maxSpread + 1e-9) {
       anchorPrice = second;
       rankTarget = 2;
-      const why = [];
-      if (gap1to2 > maxSpread + 1e-9) why.push(`₦${d1(gap1to2)} above #2 (₦${d1(second)})`);
-      if (third !== null && gap1to3 > maxSpread + 1e-9) why.push(`₦${d1(gap1to3)} above #3 (₦${d1(third)})`);
-      if (!closeToAvg) why.push(`₦${d1(gap1toAvg)} above the top-${top10.length} average (₦${d1(avgTop10)})`);
       selectionReason =
-        `#1 (₦${d1(first)}) is ${why.join(', ')} — more than the ₦${d1(maxSpread)} allowed, so it is treated as an outlier → ` +
-        `bidding above #2 (₦${d1(second)}) and sitting second`;
+        `#1 (₦${d1(first)}) is ₦${d1(gap1to2)} above #2 (₦${d1(second)}) — more than the ₦${d1(maxSpread)} allowed, so it is treated as an outlier → ` +
+        `bidding above #2 and sitting second`;
     }
   }
 
