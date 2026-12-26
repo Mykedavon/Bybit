@@ -355,7 +355,9 @@ async function runBuy(order) {
         '',
         ...paymentLines(term, detail),
         '',
-        "ℹ️ The bot did NOT mark this paid or pay it. If Nomba's P2P manager is handling it, do not pay again.",
+        String(detail && detail.status) === '20'
+          ? 'ℹ️ Already marked as paid on Bybit (not by this bot). Check the money really left before doing anything; do not pay twice.'
+          : "ℹ️ The bot did NOT mark this paid or pay it. If Nomba's P2P manager is handling it, do not pay again.",
       ];
       const msg = await sendCard(lines.join('\n'), {
         inline_keyboard: [[{ text: '📋 Copy Bank Number', copy_text: { text: String(autoPay.accountNumberOf(account) || account).slice(0, 256) } }]],
@@ -536,7 +538,9 @@ function onBuyOrders(items) {
       buyState.set(id, { phase: 'sent', msgId: null, msgIds: [] });
       checkAfterRestart(id).catch((err) => console.error('[autoPay] check error:', err.message));
     }
-    if (String(o.status ?? '') === '10' && !buyState.has(id)) {
+    // MARK_PAID=off: the other system may mark it paid before we ever see it waiting
+    const isNew = String(o.status ?? '') === '10' || (!markPaidEnabled() && String(o.status ?? '') === '20');
+    if (isNew && !buyState.has(id)) {
       buyState.set(id, { phase: 'waiting', msgId: null, msgIds: [] });
       console.log(`[orderAlerts] buy order ${id} detected — ${markPaidEnabled() ? 'marking paid' : 'showing it'} in ${waitMs() / 1000}s`);
       runBuy(o).catch((err) => console.error('[orderAlerts] buy flow error:', err.message));

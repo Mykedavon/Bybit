@@ -61,8 +61,15 @@ const AFFIRMATION_WORDS = [
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const AFFIRMATION_RE = new RegExp(`\\b(${AFFIRMATION_WORDS.map(escapeRe).join('|')})\\b`, 'i');
 
+// A complaint or a question is not a confirmation, even with "ok" in it
+// (e.g. "your okay is not going through").
+const PROBLEM_RE = /\?|\b(not|no|cannot|can't|cant|isn't|isnt|doesn't|doesnt|won't|wont|didn't|didnt|fail\w*|unable|issue|problem|wrong|error|declin\w*|reject\w*|another)\b/i;
+
 function isAffirmation(text) {
-  return !!text && AFFIRMATION_RE.test(String(text));
+  if (!text) return false;
+  const t = String(text).replace(/’/g, "'");
+  if (PROBLEM_RE.test(t.replace(/\bno problem\b/gi, 'alright'))) return false;
+  return AFFIRMATION_RE.test(t);
 }
 
 // "Are you there?" style questions. Editable: PRESENCE_WORDS="hello,hi,active,online,..."

@@ -163,7 +163,6 @@ async function sendPanel() {
     'Follow: ON = Ad 2 prices ₦0.01 under the one seller you name (tap, then type their username, or send /follow username).';
   const msg = await bot.telegram.sendMessage(chatId, text, buildPanel());
   panelMessageId = msg.message_id;
-  try { await bot.telegram.pinChatMessage(chatId, msg.message_id); } catch (_) {}
   return msg;
 }
 
