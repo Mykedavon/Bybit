@@ -130,6 +130,30 @@ function followLabel() {
 // Row 1: coin (tap = switch, with a Yes/No check)   Row 2: Sell mode | Buy mode   Row 3: Follow (per coin)
 let coinConfirming = false;
 
+// Convert button: null = closed, {} = choosing the coin, {quote} = waiting for Yes/No
+let converting = null;
+
+function convertRow() {
+  if (!converting) {
+    return [
+      Markup.button.callback(followLabel(), 'toggle_follow'),
+      Markup.button.callback('🔄 Convert', 'convert_open'),
+    ];
+  }
+  const q = converting.quote;
+  if (!q) {
+    return [
+      Markup.button.callback('💵 USDC', 'convert_to:USDC'),
+      Markup.button.callback('💲 USDT', 'convert_to:USDT'),
+      Markup.button.callback('❌', 'convert_no'),
+    ];
+  }
+  return [
+    Markup.button.callback(`✅ ${q.amount} ${q.from} → ${q.to} @ ${q.price}`, 'convert_yes'),
+    Markup.button.callback('❌ No', 'convert_no'),
+  ];
+}
+
 function buildPanel() {
   if (coinConfirming) {
     const to = coins.other();
@@ -149,7 +173,7 @@ function buildPanel() {
       Markup.button.callback(sellLabel, 'toggle_mode'),
       Markup.button.callback(buyLabel, 'toggle_buy_mode'),
     ],
-    [Markup.button.callback(followLabel(), 'toggle_follow')],
+    convertRow(),
   ]);
 }
 
@@ -160,7 +184,8 @@ async function sendPanel() {
     'Coin: tap to switch between USDC and USDT (the other coin\'s ads are taken offline).\n' +
     'Sell: Manual = the bot does not reprice or relist your sell ads; quantity and buyer messages keep running.\n' +
     'Buy: Manual = the bot does not edit the buy ads at all.\n' +
-    'Follow: ON = Ad 2 prices ₦0.01 under the one seller you name (tap, then type their username, or send /follow username).';
+    'Follow: ON = Ad 2 prices ₦0.01 under the one seller you name (tap, then type their username, or send /follow username).\n' +
+    'Convert: swaps all your Funding USDT to USDC or back on spot (asks you to confirm first).';
   const msg = await bot.telegram.sendMessage(chatId, text, buildPanel());
   panelMessageId = msg.message_id;
   return msg;
@@ -234,6 +259,51 @@ bot.action('coin_yes', async (ctx) => {
   console.log(`[mode] coin → ${result.ok ? to : 'unchanged'}: ${result.message}`);
   await refreshPanel();
   await send(config.telegram.chatId, `${result.ok ? '🔁' : '⚠️'} ${result.message}`, {}, 60 * 60 * 1000);
+});
+
+// ── Convert button ────────────────────────────────────────
+bot.action('convert_open', async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  converting = {};
+  await ctx.answerCbQuery('Convert to which coin?');
+  await refreshPanel();
+});
+
+bot.action('convert_no', async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  converting = null;
+  await ctx.answerCbQuery('Cancelled');
+  await refreshPanel();
+});
+
+bot.action(/^convert_to:(USDC|USDT)$/, async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  let q;
+  try {
+    q = await require('../managers/convert').quote(ctx.match[1]);
+  } catch (err) {
+    q = { ok: false, message: err.message };
+  }
+  converting = q.ok ? { quote: q, at: Date.now() } : null;
+  try {
+    await ctx.answerCbQuery(q.ok ? 'Check and confirm' : String(q.message).slice(0, 190), { show_alert: !q.ok });
+  } catch (_) {}
+  await refreshPanel();
+});
+
+bot.action('convert_yes', async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  const saved = converting;
+  converting = null; // cannot be tapped twice
+  const fresh = saved && saved.quote && Date.now() - saved.at < 2 * 60 * 1000;
+  try { await ctx.answerCbQuery(fresh ? 'Converting…' : 'That quote expired. Tap Convert again.'); } catch (_) {}
+  await refreshPanel();
+  if (!fresh) return;
+  // Runs on its own: the bot keeps handling other buttons meanwhile
+  require('../managers/convert')
+    .convert(saved.quote.to, saved.quote.amount)
+    .then((r) => send(config.telegram.chatId, r.message, {}, r.ok ? 3 * 60 * 1000 : 60 * 60 * 1000))
+    .catch((err) => console.error('[convert] error:', err.message));
 });
 
 // ── Follow button ─────────────────────────────────────────
