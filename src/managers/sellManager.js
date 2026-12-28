@@ -12,10 +12,11 @@ const db = require('../db');
 const config = require('../config');
 const coins = require('../coins');
 
-// Sell-price Manual mode (Telegram button): the market is not even fetched.
-function sellPriceManual() {
+// Sell-price Manual mode (Telegram button). No argument = every sell ad is manual
+// (then the market is not even fetched); a number = that one ad.
+function sellPriceManual(n) {
   try {
-    return require('../telegram/bot').isSellPriceManual();
+    return require('../telegram/bot').isSellPriceManual(n);
   } catch (_) {
     return false;
   }
@@ -336,7 +337,22 @@ function logOnChange(line) {
 }
 
 // ── Main cycle: fetch, filter, prepare candidates ────────
+// With some ads manual, a market with nobody to follow must not stop the manual
+// ads from getting their quantity updated.
 async function runSellCycle() {
+  const res = await runMarketCycle();
+  const nobody = ['no_genuine_competitor', 'no_ads_returned'].includes(res.reason);
+  if (!nobody || ![1, 2, 3].some((n) => sellPriceManual(n))) return res;
+  const none = (adId) => ({ adId, targetPrice: null, candidates: [], reason: res.reason });
+  return {
+    ok: true,
+    ad1: none(config.ads.sellAd1Id),
+    ad2: none(config.ads.sellAd2Id),
+    ad3: ad3Id() ? none(ad3Id()) : null,
+  };
+}
+
+async function runMarketCycle() {
   // Manual sell price: the bot does not look at the market or change prices.
   if (sellPriceManual()) {
     logOnChange('[market] sell price is in MANUAL mode — market not checked, prices left to you');

@@ -603,24 +603,28 @@ function emitAdLog(tag, lines, decision, ctx) {
 }
 
 // ── Main: evaluate both ads ──────────────────────────────
-function priceIsManual() {
+function priceIsManual(n) {
   try {
-    return require('../telegram/bot').isSellPriceManual();
+    return require('../telegram/bot').isSellPriceManual(n);
   } catch (_) {
     return false;
   }
 }
 
 async function evaluateBothAds(sellCycleResult, spendable) {
-  const priceManual = Boolean(sellCycleResult.manual) || priceIsManual();
+  // Each ad has its own switch. sellCycleResult.manual = the market was not read.
+  const manual = [1, 2, 3].map((n) => Boolean(sellCycleResult.manual) || priceIsManual(n));
+  const [manual1, manual2, manual3] = manual;
+  const hasAd3 = Boolean(String(config.ads.sellAd3Id || '').trim());
+  const allManual = manual1 && manual2 && (manual3 || !hasAd3);
 
-  // The floor (needed only to set prices) is skipped in manual mode.
+  // The floor (needed only to set prices) is skipped when every ad is manual.
   let weightedAvg = null;
   let ad1Floor = null;
   let ad2Floor = null;
   const margins = getMargins();
 
-  if (!priceManual) {
+  if (!allManual) {
     const cached = await getProfitFloor();
     weightedAvg = cached.weightedAvg;
     ad1Floor = cached.ad1Floor;
@@ -671,17 +675,27 @@ async function evaluateBothAds(sellCycleResult, spendable) {
   let separatedAd2Target = null;
   let ad3Target = null;
 
-  if (!priceManual) {
+  // A manual ad that is online keeps its price: the automatic ads work around it
+  const livePrice = (st) =>
+    st && (!Number.isFinite(st.status) || st.status === 10) && Number(st.price) > 0 ? Number(st.price) : null;
+  const fixed1 = manual1 ? livePrice(ad1State) : null;
+  const fixed2 = manual2 ? livePrice(ad2State) : null;
+
+  if (!allManual) {
     // Ad 1: first safely undercuttable competitor (tiny far-cheaper ads forfeited).
-    ad1Target = selectSafeTarget(
-      sellCycleResult.ad1,
-      ad1Floor,
-      'Ad 1',
-      null,
-      true,
-      ad1Lines,
-      { floorNote: `your profit floor ₦${fmt(ad1Floor)} = recent buys avg ₦${fmt(weightedAvg)} + margin ₦${margins.ad1Margin}` }
-    );
+    if (manual1) {
+      ad1Target = fixed1 === null ? null : { targetPrice: fixed1, reason: 'manual_price' };
+    } else {
+      ad1Target = selectSafeTarget(
+        sellCycleResult.ad1,
+        ad1Floor,
+        'Ad 1',
+        null,
+        true,
+        ad1Lines,
+        { floorNote: `your profit floor ₦${fmt(ad1Floor)} = recent buys avg ₦${fmt(weightedAvg)} + margin ₦${margins.ad1Margin}` }
+      );
+    }
 
     // Ad 2 must stay above ad 1 by the required gap, so it picks the next
     // competitor it can undercut above that level instead of being pushed up.
@@ -689,7 +703,7 @@ async function evaluateBothAds(sellCycleResult, spendable) {
       ad1Target && ad1Target.targetPrice !== null && ad1Target.targetPrice !== undefined
         ? Number((ad1Target.targetPrice + separationNgn()).toFixed(2))
         : null;
-    const ad2Target = selectSafeTarget(
+    const ad2Target = manual2 ? null : selectSafeTarget(
       sellCycleResult.ad2,
       ad2Floor,
       'Ad 2',
@@ -703,12 +717,12 @@ async function evaluateBothAds(sellCycleResult, spendable) {
     );
 
     // Safety net: keep Ad 2 separated from Ad 1.
-    separatedAd2Target = separateTargets(ad1Target, ad2Target, ad2Lines);
+    separatedAd2Target = manual2 ? null : separateTargets(ad1Target, ad2Target, ad2Lines);
 
     // Follow mode (AD2_FOLLOW=true): ad 2 chases one named seller and ignores the
     // normal competitor rules and the ad 1 gap. The profit floor still applies.
     const follow = sellCycleResult.ad2 && sellCycleResult.ad2.follow;
-    if (follow && follow.enabled) {
+    if (!manual2 && follow && follow.enabled) {
       if (follow.found) {
         const step = envNum('AD2_FOLLOW_UNDERCUT_NGN', 0.01);
         const wanted = Number((follow.price - step).toFixed(2));
@@ -738,6 +752,34 @@ async function evaluateBothAds(sellCycleResult, spendable) {
       }
     }
 
+    // Ad 2 is following a seller right where your manual ad 1 sits: ad 2 moves up instead
+    if (
+      fixed1 !== null && separatedAd2Target && separatedAd2Target.reason === 'follow_target' &&
+      Math.abs(separatedAd2Target.targetPrice - fixed1) < separationNgn() - 1e-9
+    ) {
+      const moved = Number((fixed1 + separationNgn()).toFixed(2));
+      ad2Lines.push(`too close to your manual ad 1 (₦${fmt(fixed1)}) → ₦${fmt(moved)}`);
+      separatedAd2Target = { ...separatedAd2Target, targetPrice: moved, reason: 'ad_separation' };
+    }
+
+    // Ad 1 on auto must not land on (or above) your manual ad 2
+    if (
+      !manual1 && fixed2 !== null && ad1Target &&
+      ad1Target.targetPrice !== null && ad1Target.targetPrice !== undefined &&
+      ad1Target.targetPrice > fixed2 - separationNgn() + 1e-9
+    ) {
+      const sep = separationNgn();
+      const below = Number((fixed2 - sep).toFixed(2));
+      // Under ad 2 if the profit floor allows it; otherwise it has to sit above
+      const moved = ad1Floor !== null && below >= ad1Floor
+        ? below
+        : Math.abs(ad1Target.targetPrice - fixed2) < sep - 1e-9 ? Number((fixed2 + sep).toFixed(2)) : ad1Target.targetPrice;
+      if (moved !== ad1Target.targetPrice) {
+        ad1Lines.push(`your manual ad 2 is at ₦${fmt(fixed2)} → ad 1 moves from ₦${fmt(ad1Target.targetPrice)} to ₦${fmt(moved)}`);
+        ad1Target = { ...ad1Target, targetPrice: moved, reason: 'ad1_around_manual_ad2' };
+      }
+    }
+
     // Bybit refuses two of your ads at (nearly) the same price. In follow mode ad 2 keeps
     // the exact follow price, so ad 1 steps aside: it moves up to ad 2's price + the gap.
     if (
@@ -757,7 +799,7 @@ async function evaluateBothAds(sellCycleResult, spendable) {
     }
 
     // Ad 3: follow the cheapest seller who shares ad 3's payment methods
-    if (ad3State) {
+    if (ad3State && !manual3) {
       ad3Target = selectSafeTarget(
         sellCycleResult.ad3,
         ad3Floor,
@@ -771,21 +813,23 @@ async function evaluateBothAds(sellCycleResult, spendable) {
         }
       );
     }
-  } else {
-    ad1Lines.push('sell price is MANUAL: price untouched, only quantity is kept in step with your balance');
-    ad2Lines.push('sell price is MANUAL: price untouched, only quantity is kept in step with your balance');
-    ad3Lines.push('sell price is MANUAL: price untouched, only quantity is kept in step with your balance');
   }
 
-  const ad1Decision = decideForAd(ad1State, ad1Target, spendable, ad1Floor, priceManual);
-  const ad2Decision = decideForAd(ad2State, separatedAd2Target, spendable, ad2Floor, priceManual);
+  [ad1Lines, ad2Lines, ad3Lines].forEach((lines, i) => {
+    if (!manual[i]) return;
+    lines.length = 0;
+    lines.push('sell price is MANUAL: price untouched, only quantity is kept in step with your balance');
+  });
+
+  const ad1Decision = decideForAd(ad1State, ad1Target, spendable, ad1Floor, manual1);
+  const ad2Decision = decideForAd(ad2State, separatedAd2Target, spendable, ad2Floor, manual2);
 
   emitAdLog('ad1', ad1Lines, ad1Decision, { weightedAvg, margin: margins.ad1Margin });
   emitAdLog('ad2', ad2Lines, ad2Decision, { weightedAvg, margin: margins.ad2Margin });
 
   let ad3Decision = null;
   if (ad3State) {
-    ad3Decision = decideForAd(ad3State, ad3Target, spendable, ad3Floor, priceManual);
+    ad3Decision = decideForAd(ad3State, ad3Target, spendable, ad3Floor, manual3);
     emitAdLog('ad3', ad3Lines, ad3Decision, { weightedAvg, margin: ad3Margin });
   }
 

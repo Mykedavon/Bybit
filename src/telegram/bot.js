@@ -16,16 +16,27 @@ bot.catch((err) => {
 // ── Bot mode state ────────────────────────────────────────
 // Two separate switches, reset on restart to 'auto' (or to 'manual' with
 // SELL_START_MANUAL=on / BUY_START_MANUAL=on):
-//   sellMode: 'manual' = the bot never changes the PRICE of your sell ads.
+//   sellModes (one per sell ad, SELL_AD1_START_MANUAL etc. override the start value):
+//             'manual' = the bot never changes the PRICE of that ad and never relists it.
 //             It still keeps the quantity up to date and still messages buyers.
-//   buyMode:  'manual' = the bot does not touch the buy ad at all.
+//   buyMode:  'manual' = online buy ads only get their quantity updated; the price is
+//             left alone and nothing is relisted.
 const startMode = (name) => (String(process.env[name] || '').trim().toLowerCase() === 'on' ? 'manual' : 'auto');
-let sellMode = startMode('SELL_START_MANUAL');
+const SELL_ADS = [1, 2, 3];
+const sellModes = Object.fromEntries(SELL_ADS.map((n) => {
+  const own = `SELL_AD${n}_START_MANUAL`;
+  return [n, startMode(String(process.env[own] || '').trim() ? own : 'SELL_START_MANUAL')];
+}));
 let buyMode = startMode('BUY_START_MANUAL');
 let panelMessageId = null;
 
-function getMode() { return sellMode; }
-function isSellPriceManual() { return sellMode === 'manual'; }
+// The sell ads that exist (ad 3 is optional)
+const sellAdsInUse = () => SELL_ADS.filter((n) => n < 3 || String(config.ads.sellAd3Id || '').trim());
+// isSellPriceManual(n) = ad n is manual; isSellPriceManual() = every sell ad is manual
+function isSellPriceManual(n) {
+  return n ? sellModes[n] === 'manual' : sellAdsInUse().every((i) => sellModes[i] === 'manual');
+}
+function getMode() { return isSellPriceManual() ? 'manual' : 'auto'; }
 function isBuyManual() { return buyMode === 'manual'; }
 // Kept for older code that still calls it (index.js). Manual mode no longer stops
 // the cycle or the buyer messages, so this always answers false.
@@ -130,6 +141,27 @@ function followLabel() {
 // Row 1: coin (tap = switch, with a Yes/No check)   Row 2: Sell mode | Buy mode   Row 3: Follow (per coin)
 let coinConfirming = false;
 
+// Sell button: true = showing the Ad:1 / Ad:2 / Ad:3 menu
+let sellMenu = false;
+
+const modeMark = (n) => (sellModes[n] === 'auto' ? '✅' : '⏸️');
+
+function sellRows(buyLabel) {
+  if (sellMenu) {
+    return [
+      sellAdsInUse().map((n) => Markup.button.callback(`Ad:${n} ${modeMark(n)}`, `sell_ad:${n}`)),
+      [Markup.button.callback('❌ Cancel', 'sell_close')],
+    ];
+  }
+  const ads = sellAdsInUse();
+  const label = ads.every((n) => sellModes[n] === 'auto')
+    ? 'Sell: Auto ✅'
+    : isSellPriceManual()
+      ? 'Sell: Manual ⏸️'
+      : `Sell: ${ads.map((n) => `${n}${modeMark(n)}`).join(' ')}`;
+  return [[Markup.button.callback(label, 'sell_menu'), Markup.button.callback(buyLabel, 'toggle_buy_mode')]];
+}
+
 // Convert button: null = closed, {} = choosing the coin, {quote} = waiting for Yes/No
 let converting = null;
 
@@ -165,14 +197,10 @@ function buildPanel() {
       ],
     ]);
   }
-  const sellLabel = sellMode === 'auto' ? 'Sell: Auto ✅' : 'Sell: Manual ⏸️';
   const buyLabel = buyMode === 'auto' ? 'Buy: Auto ✅' : 'Buy: Manual ⏸️';
   return Markup.inlineKeyboard([
     [Markup.button.callback(`Coin: ${coins.active()} 🔁`, 'toggle_coin')],
-    [
-      Markup.button.callback(sellLabel, 'toggle_mode'),
-      Markup.button.callback(buyLabel, 'toggle_buy_mode'),
-    ],
+    ...sellRows(buyLabel),
     convertRow(),
   ]);
 }
@@ -182,8 +210,8 @@ async function sendPanel() {
   const text =
     `Control panel — trading ${coins.active()}.\n` +
     'Coin: tap to switch between USDC and USDT (the other coin\'s ads are taken offline).\n' +
-    'Sell: Manual = the bot does not reprice or relist your sell ads; quantity and buyer messages keep running.\n' +
-    'Buy: Manual = the bot does not edit the buy ads at all.\n' +
+    'Sell: tap, then pick an ad to switch it. Manual ⏸️ = that ad is not repriced or relisted; quantity and buyer messages keep running.\n' +
+    'Buy: Manual = online buy ads only get their quantity updated; prices are yours and nothing is relisted.\n' +
     'Follow: ON = Ad 2 prices ₦0.01 under the one seller you name (tap, then type their username, or send /follow username).\n' +
     'Convert: swaps all your Funding USDT to USDC or back on spot (asks you to confirm first).';
   const msg = await bot.telegram.sendMessage(chatId, text, buildPanel());
@@ -208,13 +236,29 @@ async function refreshPanel() {
 }
 
 // ── Toggle handler ────────────────────────────────────────
-bot.action('toggle_mode', async (ctx) => {
-  sellMode = sellMode === 'auto' ? 'manual' : 'auto';
+bot.action('sell_menu', async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  sellMenu = true;
+  await ctx.answerCbQuery('Which ad?');
+  await refreshPanel();
+});
+
+bot.action('sell_close', async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  sellMenu = false;
+  await ctx.answerCbQuery('Closed');
+  await refreshPanel();
+});
+
+bot.action(/^sell_ad:([123])$/, async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  const n = Number(ctx.match[1]);
+  sellModes[n] = sellModes[n] === 'auto' ? 'manual' : 'auto';
   console.log(
-    `[mode] sell price → ${sellMode.toUpperCase()}` +
-      (sellMode === 'manual' ? ' (prices are yours; quantity and messages keep running)' : ' (bot sets prices again)')
+    `[mode] sell ad ${n} → ${sellModes[n].toUpperCase()}` +
+      (sellModes[n] === 'manual' ? ' (price is yours; quantity and messages keep running)' : ' (bot sets its price again)')
   );
-  await ctx.answerCbQuery(sellMode === 'auto' ? 'Sell price: Auto' : 'Sell price: Manual');
+  await ctx.answerCbQuery(`Ad ${n}: ${sellModes[n] === 'auto' ? 'Auto' : 'Manual'}`);
   await refreshPanel();
 });
 
@@ -222,7 +266,7 @@ bot.action('toggle_buy_mode', async (ctx) => {
   buyMode = buyMode === 'auto' ? 'manual' : 'auto';
   console.log(
     `[mode] buy ad → ${buyMode.toUpperCase()}` +
-      (buyMode === 'manual' ? ' (nothing on the buy ad will be edited)' : ' (bot manages the buy ad again)')
+      (buyMode === 'manual' ? ' (quantity only; price untouched, nothing relisted)' : ' (bot manages the buy ad again)')
   );
   await ctx.answerCbQuery(buyMode === 'auto' ? 'Buy ad: Auto' : 'Buy ad: Manual');
   await refreshPanel();

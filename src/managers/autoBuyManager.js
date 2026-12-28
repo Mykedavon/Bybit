@@ -15,7 +15,8 @@
 //   AUTO_BUY_FILTER_FIAT_NGN and whose max limit - min limit is at least
 //   MIN_LIMIT_SPREAD_NGN (default 15000). Bids #1 + step when the top 3 are tight,
 //   else #2 + step.
-// - Telegram "Buy ad: Manual" button: when on, this module does not touch the buy ad.
+// - Telegram "Buy ad: Manual" button: online buy ads only get their quantity kept up to
+//   date. The price is never changed and an offline ad is never relisted.
 
 const { client } = require('../bybit/client');
 const { fetchLiveBuyAds } = require('../bybit/market');
@@ -510,10 +511,7 @@ async function runAutoBuyCycle() {
   try {
     if (require('./coinManager').isSwitching()) return { ok: true, skipped: 'coin_switch' };
   } catch (_) {}
-  if (buyIsManual()) {
-    logQuiet('[autoBuy] buy ads are in MANUAL mode — nothing is edited (tap "Buy" in Telegram to give them back to the bot)');
-    return { ok: true, skipped: 'manual_mode' };
-  }
+  const manual = buyIsManual();
   const plan = buyAdPlan();
   if (plan.length === 0) {
     return { ok: true, skipped: 'no_buy_ad_id_configured' };
@@ -611,7 +609,7 @@ async function runAutoBuyCycle() {
     }
 
     // Not enough money for one order: an online ad comes down, so nobody can order what you cannot pay
-    if (byMoney) {
+    if (byMoney && !manual) {
       for (const st of states) {
         if (st.error || !st.online || !broke(st)) continue;
         step = `pause ${st.tag}`;
@@ -628,6 +626,29 @@ async function runAutoBuyCycle() {
           console.log(`[autoBuy] ${st.tag}: could not take it offline (${err.message}) — trying again next cycle`);
         }
       }
+    }
+
+    // Manual: keep the quantity of the ONLINE ads right, at your price. Nothing is relisted.
+    if (manual) {
+      const ctx = { owned, desiredQty, incomingKnown, qtyKnown, available, multi };
+      const live = states.filter((st) => !st.error && st.online && Number(st.info.price) > 0);
+      logQuiet(
+        live.length
+          ? '[autoBuy] buy ads are in MANUAL mode — quantity only, your price stays'
+          : '[autoBuy] buy ads are in MANUAL mode and offline — not relisting'
+      );
+      const results = states.filter((st) => st.error).map((st) => ({ ok: false, step: 'read', error: st.error }));
+      for (const st of qtyKnown ? live : []) {
+        step = `apply ${st.tag}`;
+        try {
+          results.push(await applyBuyAd({ ...st, needsPost: false }, { targetPrice: Number(st.info.price) }, ctx));
+        } catch (err) {
+          console.error(`[autoBuy] ${st.tag} error at step=${step}:`, err.message);
+          results.push({ ok: false, step, error: err.message });
+        }
+      }
+      const failed = results.find((r) => r && r.ok === false);
+      return failed ? { ok: false, step: failed.step, error: failed.error } : results[0] || { ok: true, skipped: 'manual_mode' };
     }
 
     // Skip an ad that cannot be posted: not enough money, or (coin target) you own enough
