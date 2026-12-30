@@ -16,7 +16,7 @@
 // holds up the others or the repricing cycle.
 
 const { p2pPost } = require('../bybit/p2pRaw');
-const { bankName } = require('../textFix'); // Nomba -> Opay in every message text
+const { bankName } = require('../textFix'); // bank name in every message text -> Nomba MicroFinance Bank
 
 const mode = () => {
   const v = String(process.env.BUYER_MESSAGING || 'on').trim().toLowerCase();
