@@ -413,6 +413,26 @@ bot.action('toggle_follow', async (ctx) => {
   }
 });
 
+// Is Nomba answering through the proxy? Says the balance, or why it could not be read.
+async function checkNomba(ctx) {
+  const nomba = require('../nomba/client');
+  if (!nomba.configured()) {
+    await ctx.reply('❌ Nomba is not set up: add NOMBA_ACCOUNT_ID, NOMBA_CLIENT_ID and NOMBA_CLIENT_SECRET in Render.');
+    return;
+  }
+  const route = String(process.env.NOMBA_PROXY_URL || '').trim() ? 'through the proxy' : 'without a proxy';
+  const started = Date.now();
+  try {
+    const amount = await nomba.balance();
+    const secs = ((Date.now() - started) / 1000).toFixed(1);
+    console.log(`[nomba] check OK ${route} in ${secs}s`);
+    await ctx.reply(`✅ Nomba is responding ${route} (${secs}s)\nBalance: ₦${amount.toLocaleString('en-US')}`);
+  } catch (err) {
+    console.log(`[nomba] check failed ${route}: ${err.message}`);
+    await ctx.reply(`❌ Nomba did not answer ${route}: ${err.message}`);
+  }
+}
+
 // Handles typed text from a chat/group (message) and from a channel (channel_post)
 async function onChatText(ctx, next) {
   const msg = ctx.message || ctx.channelPost;
@@ -423,7 +443,8 @@ async function onChatText(ctx, next) {
   if (/^\/nomba(?:@\w+)?$/i.test(text)) {
     const wallet = require('../nomba/balance');
     if (!wallet.enabled()) {
-      await ctx.reply('Buying from the Nomba balance is off.');
+      // Connection test only: reads the balance and changes nothing in the bot
+      await checkNomba(ctx);
       return;
     }
     wallet.markStale();
