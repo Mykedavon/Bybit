@@ -118,6 +118,7 @@ async function verifyAccount(list, accountNumber, term) {
   const tried = new Set();
   let reason = '';
   let mismatch = null; // the account exists, but under another name
+  let transient = false; // Nomba itself had a problem, the details may be fine
   for (const name of names) {
     const bank = findBank(list, name);
     if (!bank || tried.has(bank.code)) continue;
@@ -129,12 +130,36 @@ async function verifyAccount(list, accountNumber, term) {
       mismatch = mismatch || { bank, accountName, accountNumber, reason };
     } catch (err) {
       reason = `${bank.name}: ${err.message}`;
+      if (![400, 404, 422].includes(err.status) && !String(err.message).startsWith('Account lookup failed')) transient = true;
     }
   }
   if (mismatch) return { reason: mismatch.reason, mismatch };
   if (!tried.size) return { reason: `could not match a bank from "${names.join('" or "')}"`, final: true };
-  return { reason };
+  return { reason, transient };
 }
+
+// Read-only check before marking paid.
+// -> { ok, found } | { ok: false, need: 'bank' | 'account' | 'name' | null, reason, mismatch }
+// need = what the seller could fix; null = not their details (keys, limits, Nomba down)
+async function precheck({ detail, term }) {
+  const amount = Number(detail.amount);
+  if (!nomba.configured() || String(detail.currencyId || '') !== 'NGN' || !(amount > 0)) return { ok: false, need: null };
+  if (amount > num('AUTO_PAY_MAX_NGN', 1000000)) return { ok: false, need: null };
+  const accountNumber = accountNumberOf(term.accountNo);
+  if (!accountNumber) return { ok: false, need: 'account', reason: 'no single 10-digit account number' };
+  let found;
+  try {
+    found = await verifyAccount(await nomba.banks(), accountNumber, term);
+  } catch (err) {
+    return { ok: false, need: null, reason: err.message };
+  }
+  if (!found.reason) return { ok: true, found: { ...found, accountNumber } };
+  const need = found.mismatch ? 'name' : found.final ? 'bank' : found.transient ? null : 'account';
+  return { ok: false, need, reason: found.reason, mismatch: found.mismatch };
+}
+
+// Lets the Proceed button work for an order that is not marked paid yet
+const saveRetry = (orderId, data) => retries.set(String(orderId), data);
 
 // ── Waiting for a final answer ────────────────────────────
 const FAILED = new Set(['REFUND', 'CANCELLED', 'PAYMENT_FAILED', 'REVERSED_BY_VENDOR']);
@@ -273,4 +298,4 @@ async function send({ orderId, detail, term, dryRun, onPending, onStep, approved
   return done({ ...result, accountName });
 }
 
-module.exports = { enabled, pay, canProceed, takeRetry, holdUnpaid, confirmed, isUnpaid, paidByHand, accountNumberOf, findBank, sameName };
+module.exports = { enabled, precheck, saveRetry, pay, canProceed, takeRetry, holdUnpaid, confirmed, isUnpaid, paidByHand, accountNumberOf, findBank, sameName };

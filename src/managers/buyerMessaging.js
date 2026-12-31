@@ -439,4 +439,5 @@ module.exports = {
   checkBuyerReply,
   sendChatText,
   chatHasText,
+  readMessages,
 };

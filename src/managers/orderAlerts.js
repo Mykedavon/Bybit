@@ -30,6 +30,7 @@ const telegram = require('../telegram/bot');
 const messaging = require('./buyerMessaging');
 const autoPay = require('./autoPay');
 const accountNotice = require('./accountNotice');
+const sellerDetails = require('./sellerDetails');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const envNum = (name, fallback) => {
@@ -336,10 +337,11 @@ async function runBuy(order) {
     }
     const a = amounts(order, detail);
 
-    const term = chooseTerm(detail);
+    let term = chooseTerm(detail);
     if (!term) throw new Error('no payment details from the seller on this order');
     let account = pick(term, ['accountNo', 'accountNumber', 'mobile']);
-    if (!account) throw new Error('the seller has no account number on this order');
+    const payable = handled && autoPay.enabled() && !config.dryRun; // the seller can be asked
+    if (!account && !payable) throw new Error('the seller has no account number on this order');
     if (term.paymentType === undefined || term.paymentType === null || term.id === undefined || term.id === null) {
       throw new Error('the payment method has no id/type to mark paid with');
     }
@@ -379,6 +381,46 @@ async function runBuy(order) {
       return;
     }
 
+    // Auto pay: the details are checked first, so an order is not marked paid while the
+    // seller still has to correct them
+    let approved;
+    if (autoPay.enabled()) {
+      const r = await sellerDetails.collect({
+        order,
+        detail,
+        term,
+        onAsk: (need) =>
+          note(`💬 Order <code>${esc(id)}</code>: ${need === 'name' ? 'account name does not match' : `${need === 'bank' ? 'bank name' : 'account number'} problem`} — I asked the seller in the Bybit chat. Not marked paid yet. Do not pay by hand.`),
+      });
+      if (r.gone) {
+        console.log(`[orderAlerts] buy order ${id}: no longer waiting for payment — nothing sent`);
+        for (const msgId of st.msgIds) await telegram.deleteMessage(config.telegram.chatId, msgId);
+        st.msgIds = [];
+        st.phase = 'sent';
+        return;
+      }
+      if (r.gaveUp) {
+        const proceed = Boolean(r.mismatch);
+        if (proceed) autoPay.saveRetry(id, { detail, term, approved: r.mismatch, unmarked: true });
+        const hint = proceed
+          ? `\n\n▶️ Proceed marks it paid and sends the money to <b>${esc(r.mismatch.accountName)}</b> at ${esc(r.mismatch.bank.name)} anyway.`
+          : '';
+        await sendWarning(
+          id,
+          `🚨 <b>NOT paid and NOT marked paid — handle it on Bybit</b>\nOrder <code>${esc(id)}</code> · ${naira(a.fiat)}\nReason: ${esc(r.reason || 'the seller sent no usable details')}${hint}`,
+          proceed
+        );
+        st.phase = 'sent';
+        return;
+      }
+      if (!r.passThrough) {
+        term = r.term;
+        approved = r.approved;
+        account = term.accountNo;
+      }
+      if (!account) throw new Error('the seller has no account number on this order');
+    }
+
     // Mark as paid FIRST. If this fails, no normal message goes out and nothing is paid.
     await withRetry('mark paid', () =>
       p2pPost('/v5/p2p/order/pay', {
@@ -414,7 +456,7 @@ async function runBuy(order) {
     if (msg) st.msgId = msg.message_id;
     else console.error(`[orderAlerts] buy order ${id} IS marked as paid but the Telegram message could not be sent`);
 
-    if (auto) await runPayment(id, detail, term, note);
+    if (auto) await runPayment(id, detail, term, note, approved);
     st.phase = 'sent';
   } catch (err) {
     st.phase = 'failed';
@@ -499,8 +541,18 @@ async function proceedOrder(orderId) {
   } catch (err) {
     return { ok: false, message: `Could not check the order (${err.message}). Nothing sent; pay by hand.` };
   }
-  // Only while you are marked as paid and the seller has not released
-  if (String(d && d.status) !== '20') return { ok: false, message: 'This order is no longer waiting for release. Nothing sent.' };
+  if (saved.unmarked) {
+    // not marked paid yet: do that first
+    if (String(d && d.status) !== '10') return { ok: false, message: 'This order is no longer waiting for payment. Nothing sent.' };
+    try {
+      await withRetry('mark paid', () =>
+        p2pPost('/v5/p2p/order/pay', { orderId: id, paymentType: String(saved.term.paymentType), paymentId: String(saved.term.id) })
+      );
+    } catch (err) {
+      return { ok: false, message: `Could not mark it paid (${err.message}). Nothing sent.` };
+    }
+    autoPay.holdUnpaid(id);
+  } else if (String(d && d.status) !== '20') return { ok: false, message: 'This order is no longer waiting for release. Nothing sent.' };
   const note = async (text) => {
     const msg = await sendCard(text);
     const st = buyState.get(id);
