@@ -205,7 +205,8 @@ async function sendText(order, rawText, tag) {
 
 // Messages we sent ourselves (so they are never mistaken for the buyer's words)
 function ownTexts() {
-  return new Set([onlineFull(), onlineMsg(), feedbackMsg()].filter(Boolean));
+  const notices = require('./accountNotice').texts().map(bankName);
+  return new Set([onlineFull(), onlineMsg(), feedbackMsg(), ...notices].filter(Boolean));
 }
 
 function isOwn(content) {

@@ -9,7 +9,7 @@
 
 const { client } = require('../bybit/client');
 const { scheduleP2P } = require('../bybit/p2pRaw');
-const { fetchCompletedBuys, weightedAvgBuyPrice } = require('../bybit/orders');
+const { fetchCompletedBuys, weightedAvgBuyPrice, fetchBuysCovering, costBasis } = require('../bybit/orders');
 const config = require('../config');
 const coins = require('../coins');
 
@@ -109,6 +109,27 @@ const FLOOR_STALE_MAX_MS = 30 * 60 * 1000;
 const floorCaches = {};
 const emptyFloor = () => ({ at: 0, weightedAvg: null, ad1Floor: null, ad2Floor: null });
 
+// What the coins you hold cost: newest buys covering the USDC/USDT target, weighted by
+// quantity. When buy ads are sized from Nomba, the target is what you actually hold.
+async function averageBuyPrice() {
+  let target = config.autoBuy.targetTotalUsdc;
+  if (require('../nomba/balance').enabled()) {
+    const { total } = await require('./inventory').getUsdcBalances();
+    target = Math.max(total, 1);
+  }
+  if (!(target > 0)) return weightedAvgBuyPrice(await fetchCompletedBuys());
+  const { avg, qty, count } = costBasis(await fetchBuysCovering(target), target);
+  const sig = `${config.market.coin}|${count}|${qty.toFixed(2)}|${avg}`;
+  if (avg !== null && sig !== lastBasisSig) {
+    lastBasisSig = sig;
+    console.log(
+      `[floor] ${config.market.coin} average ₦${avg.toFixed(2)} from your newest ${count} buys = ${qty.toFixed(2)} of ${target.toFixed(2)} ${config.market.coin}`
+    );
+  }
+  return avg;
+}
+let lastBasisSig = '';
+
 async function getProfitFloor() {
   const coin = config.market.coin;
   let floorCache = floorCaches[coin] || (floorCaches[coin] = emptyFloor());
@@ -119,8 +140,7 @@ async function getProfitFloor() {
   }
 
   try {
-    const buys = await withRetry('completed buys', () => fetchCompletedBuys());
-    const weightedAvg = weightedAvgBuyPrice(buys);
+    const weightedAvg = await withRetry('completed buys', () => averageBuyPrice());
 
     const { ad1Margin, ad2Margin } = getMargins();
     const ad1Floor = weightedAvg === null ? null : Number((weightedAvg + ad1Margin).toFixed(2));
