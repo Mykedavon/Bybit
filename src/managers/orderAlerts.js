@@ -29,7 +29,6 @@ const coins = require('../coins');
 const telegram = require('../telegram/bot');
 const messaging = require('./buyerMessaging');
 const autoPay = require('./autoPay');
-const accountNotice = require('./accountNotice');
 const sellerDetails = require('./sellerDetails');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -579,7 +578,6 @@ async function checkAfterRestart(id) {
 
 // Called by the buy watcher with the latest buy orders (every 5 seconds)
 function onBuyOrders(items) {
-  accountNotice.onOrders(items.map((o) => ({ ...o, side: '0' })));
   if (!enabled()) return;
   const supported = coins.supported();
   const byId = new Map();
@@ -673,7 +671,6 @@ async function pollSell() {
     const code = res && (res.ret_code ?? res.retCode);
     if (code !== undefined && code !== 0) throw new Error(`${res.ret_msg ?? res.retMsg ?? 'error'} (ErrCode: ${code})`);
     const items = (res.result || res).items || [];
-    accountNotice.onOrders(items.map((o) => ({ ...o, side: '1' })));
     const supported = coins.supported();
     const byId = new Map();
     for (const o of items) byId.set(String(o.id), o);

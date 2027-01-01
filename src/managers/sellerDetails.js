@@ -94,10 +94,7 @@ async function collect({ order, detail, term, onAsk }) {
   const sellerNick = detail.targetNickName || order.targetNickName || null;
   const realName = term.realName || '';
   const text = questions(realName);
-  const ours = new Set([
-    ...Object.values(text),
-    ...require('./accountNotice').texts(),
-  ].map((t) => t.trim()));
+  const ours = new Set(Object.values(text).map((t) => t.trim()));
 
   const end = Date.now() + num('SELLER_REPLY_WAIT_MINUTES', 10) * 60000;
   const maxAsks = num('SELLER_MAX_QUESTIONS', 3);

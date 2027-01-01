@@ -159,6 +159,12 @@ async function balance() {
   return amount;
 }
 
+// Newest transactions on the account (money in and out)
+async function transactions(limit = 20) {
+  const json = await http('GET', `/v1/transactions/accounts?limit=${limit}`);
+  return (json.data && json.data.results) || [];
+}
+
 // Returns the transaction status for our reference, or null if Nomba has no such record
 async function statusOf(merchantTxRef) {
   try {
@@ -170,4 +176,4 @@ async function statusOf(merchantTxRef) {
   }
 }
 
-module.exports = { configured, banks, lookup, transfer, statusOf, balance };
+module.exports = { configured, banks, lookup, transfer, statusOf, balance, transactions };
