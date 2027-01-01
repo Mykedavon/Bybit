@@ -228,6 +228,32 @@ async function check(order) {
   }
 }
 
+// TEMPORARY: replay the last completed sells against Nomba, to show why they did not match
+async function replay() {
+  const list = await nomba.transactions(50);
+  const times = list.map(timeOf).filter(Boolean).sort((a, b) => a - b);
+  const iso = (t) => (t ? new Date(t).toISOString() : 'none');
+  console.log(
+    `[autoRelease] replay: ${list.length} Nomba records, ${iso(times[0])} to ${iso(times[times.length - 1])}, ` +
+      `first listed ${list[0] && list[0].timeCreated}`
+  );
+  const res = await scheduleP2P(() => client.getMyOrders({ side: '1', status: '50', page: '1', size: '4' }));
+  for (const order of ((res.result || res).items || []).slice(0, 4)) {
+    const id = String(order.id);
+    const detail = await orderInfo(id);
+    const s = {
+      id, name: await buyerName(detail, id), amount: messaging.orderFiat({ ...order, ...detail }),
+      created: Number(detail.createDate || order.createDate) || 0,
+    };
+    const same = list.filter((t) => Math.abs(Number(t.amount) - s.amount) < 0.5);
+    console.log(
+      `[autoRelease] replay ${id}: ${naira(s.amount)}, buyer "${s.name}", opened ${iso(s.created)}; same amount: ` +
+        (same.map((t) => `${t.entryType} ${t.type} ${t.status} "${senderOf(t)}" ${t.timeCreated} ` +
+          (sameName(senderOf(t), s.name) ? '(name matches)' : '(name differs)')).join(' | ') || 'none')
+    );
+  }
+}
+
 let timer = null;
 let polling = false;
 
@@ -260,6 +286,7 @@ function start() {
   if (!nomba.configured()) return console.log('[autoRelease] Nomba keys are missing — off');
   console.log(`[autoRelease] on: release ${num('RELEASE_DELAY_SECONDS', 15)}s after the payment is found in Nomba`);
   timer = setInterval(poll, 5000);
+  setTimeout(() => replay().catch((e) => console.log(`[autoRelease] replay failed: ${e.message}`)), 20000);
 }
 
 module.exports = { start, poll, hold, texts, creditsFor };
