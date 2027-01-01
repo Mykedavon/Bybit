@@ -4,8 +4,9 @@
 // The buyer has marked the order paid (status 20). A Nomba CREDIT must match it:
 //   amount = order amount, received after the order was created, sender name = the buyer's
 //   Bybit verified name. Then: ask for the receipt, wait, check again, release.
-// No match: ask which name it was sent from. Money under another name (third party) is NOT
-// released by itself: you get a Release button, unless THIRD_PARTY_RELEASE=on.
+// The buyer's name may be in the sender name or in the narration/remark.
+// No match: ask which name it was sent from, and release once the name the buyer types matches
+// the sender of the payment (third party). THIRD_PARTY_RELEASE=off leaves those to you.
 //
 // AUTO_RELEASE=on, RELEASE_DELAY_SECONDS (15), RELEASE_NO_MATCH_SECONDS (60),
 // RECEIPT_MSG, UNCONFIRMED_MSG
@@ -26,7 +27,7 @@ const num = (key, fallback) => {
 const str = (key, fallback) => String(process.env[key] || '').trim() || fallback;
 
 const enabled = () => String(process.env.AUTO_RELEASE || '').trim().toLowerCase() === 'on';
-const thirdPartyRelease = () => String(process.env.THIRD_PARTY_RELEASE || '').trim().toLowerCase() === 'on';
+const thirdPartyRelease = () => String(process.env.THIRD_PARTY_RELEASE || '').trim().toLowerCase() !== 'off';
 const receiptMsg = () => str('RECEIPT_MSG', 'I have received your payment. Please drop your payment receipt before I release.');
 const unconfirmedMsg = () => str('UNCONFIRMED_MSG', 'I could not confirm your payment. Which account name was it sent from?');
 const texts = () => [receiptMsg(), unconfirmedMsg()];
@@ -40,11 +41,15 @@ const releasedByUs = new Set();
 const held = new Set();
 const hold = (orderId) => held.add(String(orderId));
 
-async function tg(text, buttons) {
+const messages = new Map(); // orderId -> Telegram message ids, removed when the order closes
+const RELEASED_NOTE_MS = 3 * 60 * 1000;
+
+async function tg(orderId, text, buttons, deleteAfterMs = 0) {
   try {
     const options = { parse_mode: 'HTML' };
     if (buttons) options.reply_markup = { inline_keyboard: [buttons] };
-    await require('../telegram/bot').send(config.telegram.chatId, text, options);
+    const msg = await require('../telegram/bot').send(config.telegram.chatId, text, options, deleteAfterMs);
+    if (msg && !deleteAfterMs) messages.set(orderId, [...(messages.get(orderId) || []), msg.message_id]);
   } catch (err) {
     console.log(`[autoRelease] telegram failed: ${err.message}`);
   }
@@ -66,6 +71,12 @@ async function buyerName(detail, id) {
 
 const senderOf = (t) => t.senderName || t.ktaSenderName || '';
 const timeOf = (t) => Date.parse(t.timeCreated) || 0;
+
+// Bank words that are not part of anyone's name, so they never make a match
+const NOT_NAMES = /\b(bank|limited|ltd|plc|mfb|microfinance|transfer|from|to|of|the|via|payment)\b/gi;
+const names = (a, b) => sameName(String(a || '').replace(NOT_NAMES, ' '), String(b || '').replace(NOT_NAMES, ' '));
+// The Bybit name is in the sender name, or in the narration/remark
+const isFrom = (t, name) => names(senderOf(t), name) || names(t.narration, name);
 
 // Money in, successful, exactly the order amount, after the order began
 function creditsFor(list, amount, since) {
@@ -103,9 +114,9 @@ async function siblings(id, amount, name, created) {
 async function findPayment(s) {
   const list = await nomba.transactions(50);
   const sib = await siblings(s.id, s.amount, s.name, s.created);
-  const all = creditsFor(list, s.amount, sib.since).filter((t) => sameName(senderOf(t), s.name));
-  const fresh = creditsFor(list, s.amount, s.created).filter((t) => sameName(senderOf(t), s.name) && !used.has(t.id));
-  return { list, tx: all.length > sib.releasedCount && fresh.length ? fresh[fresh.length - 1] : null };
+  const all = creditsFor(list, s.amount, sib.since).filter((t) => isFrom(t, s.name));
+  const fresh = creditsFor(list, s.amount, s.created).filter((t) => isFrom(t, s.name) && !used.has(t.id));
+  return { list, sib, tx: all.length > sib.releasedCount && fresh.length ? fresh[fresh.length - 1] : null };
 }
 
 // Says in the log why nothing matched yet (only when that changes)
@@ -114,7 +125,7 @@ function explainMiss(s, list) {
   const seen = recent.slice(0, 6).map(
     (t) =>
       `${naira(t.amount)} ${t.type} ${t.status} from "${senderOf(t)}" at ${t.timeCreated}` +
-      `${sameName(senderOf(t), s.name) ? ' (name matches)' : ' (name differs)'}`
+      `${isFrom(t, s.name) ? ' (name matches)' : ' (name differs)'}`
   );
   const newest = list.reduce((m, t) => (timeOf(t) > timeOf({ timeCreated: m }) ? t.timeCreated : m), '');
   const why =
@@ -125,14 +136,21 @@ function explainMiss(s, list) {
   console.log(`[autoRelease] order ${s.id}: no match — ${why}`);
 }
 
-// A payment under another name that the buyer named in the chat
-async function thirdParty(s, list) {
+// Same amount, but not in the buyer's name (and not another waiting buyer's payment)
+function strangers(s, list) {
+  const others = [...states.values()].filter((o) => o.id !== s.id).map((o) => o.name);
+  return creditsFor(list, s.amount, s.created).filter(
+    (t) => !used.has(t.id) && !isFrom(t, s.name) && !others.some((name) => isFrom(t, name))
+  );
+}
+
+// The one the buyer named in the chat
+async function thirdParty(s, found) {
+  if (!found.length) return null;
   const said = (await messaging.readMessages(s.order))
     .filter((m) => (s.nick ? m.nick === s.nick : !texts().includes(m.content.trim())))
     .map((m) => m.content);
-  return creditsFor(list, s.amount, s.created).find(
-    (t) => !used.has(t.id) && !sameName(senderOf(t), s.name) && said.some((text) => sameName(text, senderOf(t)))
-  );
+  return found.find((t) => said.some((text) => names(text, senderOf(t))));
 }
 
 async function say(order, text, tag) {
@@ -145,18 +163,19 @@ async function releaseAfterDelay(s, tx) {
   const seconds = num('RELEASE_DELAY_SECONDS', 15);
   await say(s.order, receiptMsg(), 'receipt').catch((e) => console.log(`[autoRelease] order ${id}: ${e.message}`));
   await tg(
+    id,
     `✅ <b>Payment found in Nomba</b>\nOrder <code>${esc(id)}</code> · ${naira(s.amount)}\nFrom: ${esc(senderOf(tx))}\nReleasing in ${seconds}s.`,
     [holdButton(id)]
   );
   await sleep(seconds * 1000);
-  if (held.has(id)) return tg(`⛔ Order <code>${esc(id)}</code> held. Release it yourself.`, [releaseButton(id)]);
+  if (held.has(id)) return tg(id, `⛔ Order <code>${esc(id)}</code> held. Release it yourself.`, [releaseButton(id)]);
 
   // Check everything once more right before releasing
   const d = await orderInfo(id);
   if (String(d.status) !== '20') return console.log(`[autoRelease] order ${id}: status is now ${d.status} — not releasing`);
   const again = (await nomba.transactions(50)).find((t) => t.id === tx.id);
   if (!again || String(again.status).toUpperCase() !== 'SUCCESS') {
-    return tg(`⚠️ Order <code>${esc(id)}</code>: could not re-confirm the payment. Check Nomba.`, [releaseButton(id)]);
+    return tg(id, `⚠️ Order <code>${esc(id)}</code>: could not re-confirm the payment. Check Nomba.`, [releaseButton(id)]);
   }
   used.add(tx.id);
   const r = await require('./orderAlerts').releaseOrder(id);
@@ -164,10 +183,12 @@ async function releaseAfterDelay(s, tx) {
   else used.delete(tx.id);
   console.log(`[autoRelease] order ${id}: ${r.message}`);
   await tg(
+    id,
     r.ok
       ? `🔓 Coin released for order <code>${esc(id)}</code> · ${naira(s.amount)}`
       : `⚠️ Order <code>${esc(id)}</code>: ${esc(r.message)}`,
-    r.ok ? null : [releaseButton(id)]
+    r.ok ? null : [releaseButton(id)],
+    r.ok ? RELEASED_NOTE_MS : 0
   );
 }
 
@@ -188,54 +209,72 @@ async function check(order) {
     console.log(`[autoRelease] order ${id}: marked paid — looking for ${naira(amount)} in Nomba`);
     if (!name || name.includes('*')) {
       s.done = true;
-      return tg(`⚠️ Order <code>${esc(id)}</code>: I cannot read the buyer's verified name. Check and release by hand.`, [releaseButton(id)]);
+      return tg(id, `⚠️ Order <code>${esc(id)}</code>: I cannot read the buyer's verified name. Check and release by hand.`, [releaseButton(id)]);
     }
   }
   if (s.done || held.has(id) || Date.now() < s.next) return;
   const waited = Date.now() - s.seen;
   s.next = Date.now() + (waited < 3 * 60000 ? 10000 : 30000); // spare the proxy quota
 
-  const { list, tx } = await findPayment(s);
+  const { list, sib, tx } = await findPayment(s);
   if (!tx) explainMiss(s, list);
   if (tx) {
     console.log(`[autoRelease] order ${id}: payment found from "${senderOf(tx)}"`);
     s.done = true;
     return releaseAfterDelay(s, tx);
   }
+  const found = strangers(s, list);
+  // Money under another name is in: ask at once. Nothing at all: give it a minute first.
+  if (!s.asked && !found.length && waited < num('RELEASE_NO_MATCH_SECONDS', 60) * 1000) return;
   if (!s.asked) {
-    if (waited < num('RELEASE_NO_MATCH_SECONDS', 60) * 1000) return;
     await say(order, unconfirmedMsg(), 'unconfirmed');
     s.asked = true;
     console.log(`[autoRelease] order ${id}: not confirmed — asked the buyer for the sender name`);
-    return tg(
-      `⚠️ <b>Payment not confirmed</b>\nOrder <code>${esc(id)}</code> · ${naira(s.amount)}\nBuyer: ${esc(s.name)}\nI asked which name it was sent from.`
-    );
+    if (!found.length) {
+      await tg(
+        id,
+        `⚠️ <b>Payment not confirmed</b>\nOrder <code>${esc(id)}</code> · ${naira(s.amount)}\nBuyer: ${esc(s.name)}\nI asked which name it was sent from.`
+      );
+    }
   }
-  const other = await thirdParty(s, list);
-  // The exact amount is in, under another name: say so once, with a Release button
-  const stranger = creditsFor(list, s.amount, s.created).find((t) => !used.has(t.id) && !sameName(senderOf(t), s.name));
-  if (!other && stranger && !s.warned) {
+  if (found.length && !s.warned) {
     s.warned = true;
-    return tg(
+    await tg(
+      id,
       `🚨 <b>${naira(s.amount)} arrived under a different name</b>\nOrder <code>${esc(id)}</code>\n` +
-        `From: <b>${esc(senderOf(stranger))}</b>\nBybit buyer: <b>${esc(s.name)}</b>\n` +
-        'Not released. Tap only if you accept the risk.',
+        `From: <b>${esc(senderOf(found[0]))}</b>\nBybit buyer: <b>${esc(s.name)}</b>\n` +
+        (thirdPartyRelease() ? 'I will release if the buyer types that sender name.' : 'Not released. Tap only if you accept the risk.'),
       [releaseButton(id)]
     );
   }
-  if (other) {
+  const other = await thirdParty(s, found);
+  // One payment must never release two of this buyer's orders
+  const paidFor = other ? creditsFor(list, s.amount, sib.since).filter((t) => names(senderOf(t), senderOf(other))).length : 0;
+  if (other && paidFor > sib.releasedCount) {
     s.done = true;
+    console.log(`[autoRelease] order ${id}: buyer named the sender "${senderOf(other)}"`);
     if (thirdPartyRelease()) return releaseAfterDelay(s, other);
     return tg(
+      id,
       `🚨 <b>Third-party payment</b>\nOrder <code>${esc(id)}</code> · ${naira(s.amount)}\n` +
-        `Money came from <b>${esc(senderOf(other))}</b>, but the Bybit buyer is <b>${esc(s.name)}</b>.\n` +
-        'Not released. Tap only if you accept the risk.',
+        `The buyer confirmed the sender <b>${esc(senderOf(other))}</b>. Not released. Tap only if you accept the risk.`,
       [releaseButton(id)]
     );
   }
   if (waited > 30 * 60000) {
     s.done = true;
-    return tg(`⚠️ Order <code>${esc(id)}</code>: still no matching payment after 30 minutes. I stopped checking.`);
+    return tg(id, `⚠️ Order <code>${esc(id)}</code>: still no matching payment after 30 minutes. I stopped checking.`);
+  }
+}
+
+// Remove the messages of orders that have closed
+async function tidy(open) {
+  for (const [id, ids] of [...messages]) {
+    if (open.has(id)) continue;
+    const d = await orderInfo(id);
+    if (!['40', '50'].includes(String(d && d.status))) continue; // e.g. appeal: keep them
+    messages.delete(id);
+    for (const msgId of ids) await require('../telegram/bot').deleteMessage(config.telegram.chatId, msgId);
   }
 }
 
@@ -259,6 +298,7 @@ async function poll() {
     }
     const open = new Set(orders.map((o) => String(o.id)));
     for (const id of states.keys()) if (!open.has(id)) states.delete(id);
+    await tidy(open);
   } catch (err) {
     console.log(`[autoRelease] poll error: ${err.message}`);
   } finally {
