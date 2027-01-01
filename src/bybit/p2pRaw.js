@@ -3,12 +3,15 @@
 // with global request pacing and jittered rate-limit backoff.
 
 const crypto = require('crypto');
+const { AsyncLocalStorage } = require('async_hooks');
 const config = require('../config');
 
 const BASE_URL = process.env.BYBIT_P2P_BASE_URL || 'https://api.bybit.com';
 const RECV_WINDOW = '5000';
 const MIN_GAP_MS = Number(process.env.BYBIT_P2P_MIN_GAP_MS || 650);
 const MAX_RATE_RETRIES = 3;
+const REQUEST_TIMEOUT_MS = 15000; // one HTTP request
+const JOB_TIMEOUT_MS = Number(process.env.BYBIT_P2P_JOB_TIMEOUT_MS || 45000); // one queued job
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -16,12 +19,31 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let queue = Promise.resolve();
 let nextAllowedAt = 0;
 
+// Marks code that is already running inside a queued job
+const insideJob = new AsyncLocalStorage();
+
+// A job that never answers must not freeze everything queued behind it
+function withTimeLimit(promise) {
+  let timer;
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Bybit did not answer within ${JOB_TIMEOUT_MS / 1000}s`)),
+      JOB_TIMEOUT_MS
+    );
+  });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
 function scheduleP2P(fn) {
+  // A job that asks for another Bybit call runs it straight away. Queuing it
+  // would put it behind its own caller, and neither would ever finish.
+  if (insideJob.getStore()) return Promise.resolve().then(fn);
+
   const run = async () => {
     const wait = Math.max(0, nextAllowedAt - Date.now());
     if (wait > 0) await sleep(wait);
     nextAllowedAt = Date.now() + MIN_GAP_MS;
-    return fn();
+    return withTimeLimit(insideJob.run(true, async () => fn()));
   };
 
   const next = queue.then(run, run);
@@ -48,6 +70,7 @@ async function rawPostOnce(path, body) {
       'X-BAPI-RECV-WINDOW': RECV_WINDOW,
     },
     body: payload,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 
   const text = await res.text();

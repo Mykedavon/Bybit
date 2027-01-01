@@ -29,6 +29,7 @@ async function rawBybitPost(path, body) {
     .digest('hex');
 
   const response = await axios.post(`https://api.bybit.com${path}`, body, {
+    timeout: 15000,
     headers: {
       'X-BAPI-API-KEY': apiKey,
       'X-BAPI-SIGN': signature,
