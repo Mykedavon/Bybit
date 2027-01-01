@@ -108,6 +108,23 @@ async function findPayment(s) {
   return { list, tx: all.length > sib.releasedCount && fresh.length ? fresh[fresh.length - 1] : null };
 }
 
+// Says in the log why nothing matched yet (only when that changes)
+function explainMiss(s, list) {
+  const recent = list.filter((t) => String(t.entryType).toUpperCase() === 'CREDIT' && timeOf(t) >= s.created - 30 * 60000);
+  const seen = recent.slice(0, 6).map(
+    (t) =>
+      `${naira(t.amount)} ${t.type} ${t.status} from "${senderOf(t)}" at ${t.timeCreated}` +
+      `${sameName(senderOf(t), s.name) ? ' (name matches)' : ' (name differs)'}`
+  );
+  const newest = list.reduce((m, t) => (timeOf(t) > timeOf({ timeCreated: m }) ? t.timeCreated : m), '');
+  const why =
+    `buyer "${s.name}", order opened ${new Date(s.created).toISOString()}; ` +
+    (seen.length ? `money in since then: ${seen.join(' | ')}` : `no money in among ${list.length} Nomba records (newest ${newest || 'none'})`);
+  if (why === s.why) return;
+  s.why = why;
+  console.log(`[autoRelease] order ${s.id}: no match — ${why}`);
+}
+
 // A payment under another name that the buyer named in the chat
 async function thirdParty(s, list) {
   const said = (await messaging.readMessages(s.order))
@@ -179,7 +196,9 @@ async function check(order) {
   s.next = Date.now() + (waited < 3 * 60000 ? 10000 : 30000); // spare the proxy quota
 
   const { list, tx } = await findPayment(s);
+  if (!tx) explainMiss(s, list);
   if (tx) {
+    console.log(`[autoRelease] order ${id}: payment found from "${senderOf(tx)}"`);
     s.done = true;
     return releaseAfterDelay(s, tx);
   }
@@ -187,6 +206,7 @@ async function check(order) {
     if (waited < num('RELEASE_NO_MATCH_SECONDS', 60) * 1000) return;
     await say(order, unconfirmedMsg(), 'unconfirmed');
     s.asked = true;
+    console.log(`[autoRelease] order ${id}: not confirmed — asked the buyer for the sender name`);
     return tg(
       `⚠️ <b>Payment not confirmed</b>\nOrder <code>${esc(id)}</code> · ${naira(s.amount)}\nBuyer: ${esc(s.name)}\nI asked which name it was sent from.`
     );
