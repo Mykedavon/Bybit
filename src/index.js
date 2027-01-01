@@ -279,26 +279,6 @@ function launchTelegramWithTimeout(ms = 15000) {
   ]);
 }
 
-async function logTransactionShape() {
-  const nomba = require('./nomba/client');
-  if (!nomba.configured()) return;
-  const KEEP = /^(type|status|source|entryType|amount|timeCreated|currency|gatewayMessage)$/i;
-  const mask = (v, k) => {
-    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([key, x]) => [key, mask(x, key)]));
-    if (KEEP.test(k) || typeof v !== 'string') return v;
-    return v.replace(/[A-Za-z]/g, 'a').replace(/\d/g, '9');
-  };
-  const list = await nomba.transactions(20);
-  console.log(`[nombaShape] ${list.length} transactions, types: ${[...new Set(list.map((t) => `${t.type}/${t.entryType || '-'}`))].join(', ')}`);
-  const seen = new Set();
-  for (const t of list) {
-    const key = `${t.type}/${t.entryType || ''}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    console.log(`[nombaShape] ${JSON.stringify(mask(t, '')).slice(0, 1800)}`);
-  }
-}
-
 // ── Startup ───────────────────────────────────────────────
 async function main() {
   console.log('[startup] loading config…');
@@ -362,8 +342,8 @@ async function main() {
   // 4c. Post-payment silence: 3 chat messages if a paid order is not released in time
   postPaymentSilence.start();
 
-  // One-off: show the shape of Nomba's transaction history (names and numbers masked)
-  logTransactionShape().catch((err) => console.log(`[nombaShape] ${err.message}`));
+  // 4d. Release sold coin once the buyer's money is in Nomba (AUTO_RELEASE=on)
+  require('./managers/autoRelease').start();
 
   // 5. Daily report check every 30s
   setInterval(maybeSendDailyReport, 30 * 1000);

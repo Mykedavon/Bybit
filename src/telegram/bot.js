@@ -100,6 +100,14 @@ bot.action(/^release:(.+)$/, async (ctx) => {
   }
 });
 
+// ── Hold: stop an automatic release that is counting down ──
+bot.action(/^hold:(.+)$/, async (ctx) => {
+  if (!fromMyChat(ctx)) return ctx.answerCbQuery();
+  require('../managers/autoRelease').hold(ctx.match[1]);
+  try { await ctx.answerCbQuery('Held. It will not be released automatically.'); } catch (_) {}
+  try { await ctx.editMessageReplyMarkup(undefined); } catch (_) {}
+});
+
 // ── Proceed (pay anyway, under a not-paid warning on a buy order) ──
 bot.action(/^proceed:(.+)$/, async (ctx) => {
   if (!fromMyChat(ctx)) return ctx.answerCbQuery();

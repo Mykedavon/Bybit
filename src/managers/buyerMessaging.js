@@ -205,7 +205,8 @@ async function sendText(order, rawText, tag) {
 
 // Messages we sent ourselves (so they are never mistaken for the buyer's words)
 function ownTexts() {
-  return new Set([onlineFull(), onlineMsg(), feedbackMsg()].filter(Boolean));
+  const release = require('./autoRelease').texts().map(bankName);
+  return new Set([onlineFull(), onlineMsg(), feedbackMsg(), ...release].filter(Boolean));
 }
 
 function isOwn(content) {
