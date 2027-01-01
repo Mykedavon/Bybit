@@ -3,8 +3,11 @@
 // details. If the bank, account number or account name is wrong, ask the seller in the Bybit
 // chat, read the reply and try again with what they sent.
 //
-// Safety: chat details are used only when Nomba's account name matches the seller's Bybit
-// verified name. A reply can never override a name mismatch.
+// Safety: an account number typed in the chat is used only when Nomba's account name matches
+// the seller's Bybit verified name.
+// Name mismatch on the account that is ON THE ORDER: the seller is asked which name will show;
+// if they answer with the name Nomba gives for that account, it is paid.
+// SELLER_CONFIRM_NAME=off leaves mismatches to you (Proceed button).
 //
 // SELLER_REPLY_WAIT_MINUTES (default 10), SELLER_MAX_QUESTIONS (default 3)
 
@@ -20,12 +23,14 @@ const num = (key, fallback) => {
 };
 
 const questions = (realName) => ({
-  bank: 'Hello, the bank name on your payment details is missing or not recognised. Please which bank is it? Kindly reply with the bank name.',
-  account: 'Hello, I could not verify your account number. Please send your correct 10-digit account number and the bank name.',
+  bank: 'Hello, the bank name is missing or not recognised on your payment details. Please what is the name of your bank?',
+  account: 'Hello, your account number is invalid. Please send the correct 10-digit account number and the name of your bank.',
   name:
-    `Hello, the name on that account does not match your Bybit verified name${realName ? ` (${realName})` : ''}. ` +
-    'Please send an account number and bank name that are in your own name.',
+    `Hello, name mismatch: the name on that account does not match your Bybit verified name${realName ? ` (${realName})` : ''}. ` +
+    'Which name will I see on the account?',
 });
+
+const confirmByName = () => String(process.env.SELLER_CONFIRM_NAME || '').trim().toLowerCase() !== 'off';
 
 // Words that are never a bank name on their own
 const PLAIN = new Set(
@@ -61,9 +66,9 @@ function fromChat(list, texts) {
   return { accountNumber, banks };
 }
 
-async function sellerTexts(order, sellerNick, ours) {
-  const messages = await messaging.readMessages(order);
+function sellerTexts(messages, sellerNick, ours, after = 0) {
   return messages
+    .filter((m) => !after || m.createDate > after)
     .filter((m) => (sellerNick ? m.nick === sellerNick : true))
     .filter((m) => m.content && !ours.has(m.content.trim()))
     .sort((a, b) => a.createDate - b.createDate)
@@ -106,7 +111,17 @@ async function collect({ order, detail, term, onAsk }) {
   while (Date.now() < end) {
     try {
       list = list || (await nomba.banks());
-      const texts = await sellerTexts(order, sellerNick, ours);
+      const messages = await messaging.readMessages(order);
+      const texts = sellerTexts(messages, sellerNick, ours);
+      // The seller names what the account on the order will show
+      const m = check.mismatch;
+      if (confirmByName() && sellerNick && m && m.accountNumber === autoPay.accountNumberOf(term.accountNo)) {
+        const askedAt = messages.find((x) => x.nick !== sellerNick && x.content.trim() === text.name.trim());
+        if (askedAt && sellerTexts(messages, sellerNick, ours, askedAt.createDate).some((t) => autoPay.sameName(t, m.accountName))) {
+          console.log(`[sellerDetails] order ${id}: the seller confirmed the account name "${m.accountName}" — paying`);
+          return { term: { ...term, bankName: m.bank.name }, approved: m };
+        }
+      }
       const said = fromChat(list, texts);
       const accountNumber = said.accountNumber || autoPay.accountNumberOf(term.accountNo);
       const banks = said.banks.length ? said.banks : [null];

@@ -2,14 +2,15 @@
 // SELL orders: releases the coin once the buyer's money is really in your Nomba account.
 //
 // The buyer has marked the order paid (status 20). A Nomba CREDIT must match it:
-//   amount = order amount, received after the order was created, sender name = the buyer's
-//   Bybit verified name. Then: ask for the receipt, wait, check again, release.
+//   amount = order amount (or rounded up by at most RELEASE_OVERPAY_MAX_NGN, default 100),
+//   received after the order was created, sender name = the buyer's Bybit verified name. Then: ask for the receipt, wait, check again, release.
 // The buyer's name may be in the sender name or in the narration/remark.
-// No match: ask which name it was sent from, and release once the name the buyer types matches
-// the sender of the payment (third party). THIRD_PARTY_RELEASE=off leaves those to you.
+// No match: ask (the question says why: name mismatch, amount short or nothing received), and
+// release once the name the buyer types matches a payment received (third party). A payment
+// showing only one name counts when the buyer types a name containing it, exact amount only. THIRD_PARTY_RELEASE=off leaves those to you.
 //
 // AUTO_RELEASE=on, RELEASE_DELAY_SECONDS (15), RELEASE_NO_MATCH_SECONDS (60),
-// RECEIPT_MSG, UNCONFIRMED_MSG
+// RECEIPT_MSG, UNCONFIRMED_MSG, NAME_MISMATCH_MSG
 
 const nomba = require('../nomba/client');
 const messaging = require('./buyerMessaging');
@@ -29,8 +30,13 @@ const str = (key, fallback) => String(process.env[key] || '').trim() || fallback
 const enabled = () => String(process.env.AUTO_RELEASE || '').trim().toLowerCase() === 'on';
 const thirdPartyRelease = () => String(process.env.THIRD_PARTY_RELEASE || '').trim().toLowerCase() !== 'off';
 const receiptMsg = () => str('RECEIPT_MSG', 'I have received your payment. Please drop your payment receipt before I release.');
-const unconfirmedMsg = () => str('UNCONFIRMED_MSG', 'I could not confirm your payment. Which account name was it sent from?');
-const texts = () => [receiptMsg(), unconfirmedMsg()];
+const unconfirmedMsg = () => str('UNCONFIRMED_MSG', 'I have not received your payment yet. Which name will I see on the account you sent it from?');
+const mismatchMsg = () =>
+  str('NAME_MISMATCH_MSG', 'Name mismatch: the payment I can see is not in your Bybit verified name. Which name will I see on the account?');
+const shortMsg = (got, amount) =>
+  `The amount is short: I received ${naira(got)} but the order is ${naira(amount)}. Please send the balance of ${naira(Math.round((amount - got) * 100) / 100)}.`;
+const texts = () => [receiptMsg(), unconfirmedMsg(), mismatchMsg()];
+const overpayMax = () => num('RELEASE_OVERPAY_MAX_NGN', 100);
 
 const GAP_SLACK_MS = 60000; // clock difference between Bybit and Nomba
 const WINDOW_MS = 2 * 60 * 60 * 1000;
@@ -78,13 +84,16 @@ const names = (a, b) => sameName(String(a || '').replace(NOT_NAMES, ' '), String
 // The Bybit name is in the sender name, or in the narration/remark
 const isFrom = (t, name) => names(senderOf(t), name) || names(t.narration, name);
 
-// Money in, successful, exactly the order amount, after the order began
+const moneyIn = (t) => String(t.entryType).toUpperCase() === 'CREDIT' && String(t.status).toUpperCase() === 'SUCCESS';
+const exact = (t, amount) => Math.abs(Number(t.amount) - amount) < 0.5;
+
+// Money in, successful, the order amount (or a little over), after the order began
 function creditsFor(list, amount, since) {
   return list.filter(
     (t) =>
-      String(t.entryType).toUpperCase() === 'CREDIT' &&
-      String(t.status).toUpperCase() === 'SUCCESS' &&
-      Math.abs(Number(t.amount) - amount) < 0.5 &&
+      moneyIn(t) &&
+      Number(t.amount) - amount > -0.5 &&
+      Number(t.amount) - amount <= overpayMax() + 0.001 &&
       timeOf(t) >= since - GAP_SLACK_MS
   );
 }
@@ -101,7 +110,8 @@ async function siblings(id, amount, name, created) {
     const other = String(o.id);
     const at = Number(o.createDate) || 0;
     if (other === id || String(o.status) === '40' || Math.abs(at - created) > WINDOW_MS) continue;
-    if (Math.abs(messaging.orderFiat(o) - amount) >= 0.5) continue;
+    // orders close enough in value that one payment could be counted for either
+    if (Math.abs(messaging.orderFiat(o) - amount) > overpayMax() + 0.5) continue;
     const d = await orderInfo(other);
     if (!sameName(await buyerName(d, other), name)) continue;
     since = Math.min(since, at);
@@ -116,7 +126,9 @@ async function findPayment(s) {
   const sib = await siblings(s.id, s.amount, s.name, s.created);
   const all = creditsFor(list, s.amount, sib.since).filter((t) => isFrom(t, s.name));
   const fresh = creditsFor(list, s.amount, s.created).filter((t) => isFrom(t, s.name) && !used.has(t.id));
-  return { list, sib, tx: all.length > sib.releasedCount && fresh.length ? fresh[fresh.length - 1] : null };
+  // closest to the order amount first, then the oldest (the list is newest first)
+  const best = [...fresh].reverse().sort((a, b) => Number(a.amount) - Number(b.amount))[0];
+  return { list, sib, tx: all.length > sib.releasedCount && best ? best : null };
 }
 
 // Says in the log why nothing matched yet (only when that changes)
@@ -144,13 +156,40 @@ function strangers(s, list) {
   );
 }
 
+const words = (s) => String(s || '').replace(NOT_NAMES, ' ').toLowerCase().split(/[^a-z]+/).filter((w) => w.length > 1);
+
+// A payment that shows only one name ("OLUWASEUN") can never share two words with anything,
+// so it counts when the buyer's message contains that name and the amount is exact
+function oneNameMatch(t, text, amount) {
+  const sender = words(senderOf(t));
+  return sender.length === 1 && sender[0].length >= 4 && exact(t, amount) && words(text).includes(sender[0]);
+}
+
 // The one the buyer named in the chat
 async function thirdParty(s, found) {
   if (!found.length) return null;
   const said = (await messaging.readMessages(s.order))
     .filter((m) => (s.nick ? m.nick === s.nick : !texts().includes(m.content.trim())))
     .map((m) => m.content);
-  return found.find((t) => said.some((text) => names(text, senderOf(t))));
+  const hit = found.find((t) => said.some((text) => isFrom(t, text) || oneNameMatch(t, text, s.amount)));
+  if (!hit && said.length) {
+    const last = String(said[0]).replace(/\d/g, 'x').slice(0, 60);
+    if (last !== s.lastReply) {
+      s.lastReply = last;
+      console.log(`[autoRelease] order ${s.id}: buyer wrote "${last}" — it matches no payment yet`);
+    }
+  }
+  return hit || null;
+}
+
+// The buyer's own payment, but less than the order
+function shortPayment(s, list) {
+  return list.find(
+    (t) =>
+      moneyIn(t) && !used.has(t.id) && timeOf(t) >= s.created - GAP_SLACK_MS && isFrom(t, s.name) &&
+      Number(t.amount) >= s.amount / 2 && s.amount - Number(t.amount) >= 0.5 &&
+      ![...states.values()].some((o) => o.id !== s.id && exact(t, o.amount))
+  );
 }
 
 async function say(order, text, tag) {
@@ -164,7 +203,8 @@ async function releaseAfterDelay(s, tx) {
   await say(s.order, receiptMsg(), 'receipt').catch((e) => console.log(`[autoRelease] order ${id}: ${e.message}`));
   await tg(
     id,
-    `✅ <b>Payment found in Nomba</b>\nOrder <code>${esc(id)}</code> · ${naira(s.amount)}\nFrom: ${esc(senderOf(tx))}\nReleasing in ${seconds}s.`,
+    `✅ <b>Payment found in Nomba</b>\nOrder <code>${esc(id)}</code> · ${naira(s.amount)}\nFrom: ${esc(senderOf(tx))}` +
+      `${exact(tx, s.amount) ? '' : `\nReceived: ${naira(tx.amount)}`}\nReleasing in ${seconds}s.`,
     [holdButton(id)]
   );
   await sleep(seconds * 1000);
@@ -224,16 +264,24 @@ async function check(order) {
     return releaseAfterDelay(s, tx);
   }
   const found = strangers(s, list);
-  // Money under another name is in: ask at once. Nothing at all: give it a minute first.
-  if (!s.asked && !found.length && waited < num('RELEASE_NO_MATCH_SECONDS', 60) * 1000) return;
-  if (!s.asked) {
-    await say(order, unconfirmedMsg(), 'unconfirmed');
-    s.asked = true;
-    console.log(`[autoRelease] order ${id}: not confirmed — asked the buyer for the sender name`);
-    if (!found.length) {
+  const short = shortPayment(s, list);
+  // Money is in but does not fit: ask at once. Nothing at all: give it a minute first.
+  if (!s.asked && !found.length && !short && waited < num('RELEASE_NO_MATCH_SECONDS', 60) * 1000) return;
+  // The question says what is wrong; asked again only if the problem changes
+  const kind = short ? 'short' : found.length ? 'name' : 'none';
+  if (!s.asked || (kind !== 'none' && kind !== s.asked)) {
+    const question = kind === 'short' ? shortMsg(Number(short.amount), s.amount) : kind === 'name' ? mismatchMsg() : unconfirmedMsg();
+    await say(order, question, 'unconfirmed');
+    s.asked = kind;
+    console.log(`[autoRelease] order ${id}: not confirmed (${kind}) — asked the buyer`);
+    if (kind !== 'name') {
       await tg(
         id,
-        `⚠️ <b>Payment not confirmed</b>\nOrder <code>${esc(id)}</code> · ${naira(s.amount)}\nBuyer: ${esc(s.name)}\nI asked which name it was sent from.`
+        `⚠️ <b>Payment not confirmed</b>\nOrder <code>${esc(id)}</code> · ${naira(s.amount)}\nBuyer: ${esc(s.name)}\n` +
+          (kind === 'short'
+            ? `Only ${naira(short.amount)} arrived. I asked for the balance; check it arrives, then release.`
+            : 'Nothing received yet. I asked which name it was sent from.'),
+        kind === 'short' ? [releaseButton(id)] : null
       );
     }
   }
@@ -249,7 +297,8 @@ async function check(order) {
   }
   const other = await thirdParty(s, found);
   // One payment must never release two of this buyer's orders
-  const paidFor = other ? creditsFor(list, s.amount, sib.since).filter((t) => names(senderOf(t), senderOf(other))).length : 0;
+  const sameSender = (t) => t.id === other.id || words(senderOf(t)).join(' ') === words(senderOf(other)).join(' ') || names(senderOf(t), senderOf(other));
+  const paidFor = other ? creditsFor(list, s.amount, sib.since).filter(sameSender).length : 0;
   if (other && paidFor > sib.releasedCount) {
     s.done = true;
     console.log(`[autoRelease] order ${id}: buyer named the sender "${senderOf(other)}"`);

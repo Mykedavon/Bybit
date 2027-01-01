@@ -69,7 +69,7 @@ const bankKey = (s) =>
   String(s || '')
     .toLowerCase()
     .replace(/\([^)]*\)/g, ' ')
-    .replace(/\b(plc|limited|ltd|bank plc|microfinance bank|mfbank|mfb|digital services)\b/g, ' ')
+    .replace(/\b(plc|limited|ltd|microfinance bank|mfbank|mfb|digital services)\b/g, ' ')
     .replace(/[^a-z0-9]/g, '');
 
 // Exactly one bank must match, otherwise null (never guess where money goes)
